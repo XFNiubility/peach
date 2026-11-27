@@ -68,6 +68,17 @@ describe('舞台岛', () => {
       await page.locator(card(ITEM.plain)).first().click();
       await page.locator(ITEM_READY).waitFor();
       assert.deepEqual(await stageShape(page), { host: true, modal: true, stages: 1, hosts: 1 });
+      const feedback = page.locator('#stage [data-feedback-launcher] button');
+      await feedback.waitFor();
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('#stage [data-feedback-launcher] button');
+        if (!trigger) return false;
+        const box = trigger.getBoundingClientRect();
+        const middle = box.left + box.width / 2;
+        return box.top > innerHeight / 2 && box.bottom <= innerHeight &&
+          trigger.contains(document.elementFromPoint(middle, box.top + 2)) &&
+          trigger.contains(document.elementFromPoint(middle, box.bottom - 2));
+      });
       await page.evaluate(() => { (window as unknown as { stageHost: Element }).stageHost = document.querySelector('[data-stage-host]')! });
       await page.locator('#closeStage').click();
       await pathIs(page, '/');
@@ -347,11 +358,20 @@ describe('舞台岛', () => {
 
       const info = await page.locator('#miniplayerInfo').boundingBox();
       assert.ok(info);
+      await page.evaluate(() => {
+        const notice = document.createElement('div');
+        notice.id = 'miniplayer-layer-probe';
+        Object.assign(notice.style, { position: 'fixed', left: '100px', top: '140px', width: '40px', height: '40px',
+          zIndex: 'var(--layer-popover)', background: 'var(--surface)' });
+        document.body.append(notice);
+      });
       await page.mouse.move(info.x + info.width / 2, info.y + info.height / 2);
       await page.mouse.down();
       await page.mouse.move(info.x - 200, info.y - 200, { steps: 6 });
       await page.mouse.move(120, 160, { steps: 6 });
+      assert.equal(await page.evaluate(() => document.elementFromPoint(120, 160)?.closest('#miniplayer')?.id), 'miniplayer');
       await page.mouse.up();
+      await page.locator('#miniplayer-layer-probe').evaluate(node => node.remove());
       await page.waitForFunction(() => document.getElementById('miniplayer')?.dataset.corner === 'tl', null, { timeout: 5_000 });
       assert.equal(await page.locator('#miniplayer').evaluate((node) => (node as HTMLElement).style.transform), '');
       await pathIs(page, '/');
@@ -412,19 +432,23 @@ describe('舞台岛', () => {
     }
   });
 
-  it('标签搜索框里按 Escape 只收起选择器，舞台留着；再按一下才关舞台', { timeout: 60_000 }, async () => {
+  it('编辑框的标签搜索框里按 Escape 只收起选择器；再按一下关编辑框，舞台始终留着', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
-      await page.locator('#tagPlus').click();
-      await page.locator('#tagPicker:not([hidden])').waitFor();
-      await page.locator('#tagPickSearch').focus();
+      const editor = page.locator('dialog[data-item-edit-dialog]');
+      await page.locator('#stage [data-item-edit-open]').click();
+      await editor.waitFor();
+      await editor.locator('#tagPlus').click();
+      await editor.locator('#tagPicker:not([hidden])').waitFor();
+      await editor.locator('#tagPickSearch').focus();
       await page.keyboard.press('Escape');
-      await page.locator('#tagPicker').waitFor({ state: 'hidden' });
-      assert.equal(await page.locator('#stage[open]').count(), 1, 'Escape 连舞台一起关了');
+      await editor.locator('#tagPicker').waitFor({ state: 'hidden' });
+      assert.equal(await editor.count(), 1, 'Escape 连编辑框一起关了');
+      await page.keyboard.press('Escape');
+      await editor.waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#stage[open]').count(), 1, 'Escape 关编辑框时把舞台也关了');
       assert.equal(await page.evaluate(() => location.pathname), `/assets/${ITEM.plain}`);
-      await page.keyboard.press('Escape');
-      await pathIs(page, '/');
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();

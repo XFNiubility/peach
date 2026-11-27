@@ -7,29 +7,32 @@
  * 两排「你在哪儿」各有一块滑动玻璃（视图键那块是圆的），由 `use-view-glide.ts` 挪；它们是浮层根上
  * 的常驻节点，换筛选、换视图都只挪不重建。源文件那两枚键仍由遗留层拼（照片详情里复用的是同一对），
  * 那一格用 `dangerouslySetInnerHTML`，React 不拥有里面的节点。 */
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { Radio, RadioGroup } from 'react-aria-components';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Radio } from 'react-aria-components';
 import { icon } from '@peach/legacy/core';
 
-import { FilterGlassRows, FilterIconButton, FilterPill } from '../components/filter-glass';
+import { FilterGlassRows, FilterIconButton, FilterSearch, FilterTagStrip, FilterToolbarControls } from '../components/filter-glass';
+import { FilterDropdown } from '../components/filter-dropdown';
 import { LibraryShortcuts } from '../library-shortcuts/shortcut-controls';
 import { AsyncText } from '../components/async-text';
 import { FolderBrowseToggle } from '../catalog-folders/catalog-folders-page';
 import { SEGMENTED_GLASS_TRACK, SEGMENT_GLASS } from '../components/segmented';
+import { GlassSegmentGroup } from '../components/glass-segments';
 import { spriteGlyph } from '../components/sprite-glyph';
-import { IconSwap } from '../components/icon-swap';
+import { SortKeys } from '../components/sort-controls';
 import { useViewGlide } from '../components/use-view-glide';
 import { useCatalogView } from '../catalog-grid/catalog-view';
 import { CatalogViewToggle } from '../catalog-grid/catalog-view-toggle';
 import { sourceIcon } from '../follow-feed/follow-marks';
 import {
   videoOnly, type EntityComboItem, type EntityFilterActions, type EntityFilterHelpers, type EntityFilterProps, type EntityOnlineHead,
-  type EntityPhotoHead, type EntitySortKey, type EntityVideoHead, type EntityView, type EntityViewKeys, type SegmentOption,
+  type EntityPhotoHead, type EntityVideoHead, type EntityView, type EntityViewKeys, type SegmentOption,
 } from './entity-filter';
+import { t } from '../../i18n';
 
 const Sep = () => <span data-entity-sep="" aria-hidden="true" />;
 const ShuffleIcon = spriteGlyph('shuffle');
-const SortUpIcon = spriteGlyph('arrow-up'), SortDownIcon = spriteGlyph('arrow-down');
+export { SortKeys } from '../components/sort-controls';
 
 export function EntityFilterPage(props: EntityFilterProps) {
   const { view, views, state, states, tags, combo, actions, helpers } = props;
@@ -37,6 +40,13 @@ export function EntityFilterPage(props: EntityFilterProps) {
   /* 在线视图也有自己的状态、来源与标签（关注页那一套），只是数的是关注里的条目。 */
   const online = view === 'online' ? props.online : null;
   const filtered = onVideos || !!online;
+  const tagChoices = (onVideos ? tags : online?.tags || []).map(tag => ({ id: tag.k, label: tag.label, count: tag.n, selected: tag.selected }));
+  const toggleTag = online ? actions.onlineTag : actions.toggleTag;
+  const fields = online?.providers.length || tagChoices.length ? <>
+    {online?.providers.length ? <OnlineSourceFilter orderKey="source" label={t('follow:searchResults.source')} head={online} onSelect={actions.onlineProvider} /> : null}
+    {tagChoices.length ? <FilterDropdown id={online ? 'entity-online-tags' : 'entity-tags'} orderKey="tags" label={t('catalog:shared.tags')}
+      choices={tagChoices} onSelect={toggleTag} /> : null}
+  </> : null;
   const stateNow = online ? online.status : state;
   const stateOptions = online ? online.statuses.map(([k, label]) => ({ k, label })) : states;
   const statePane = useRef<HTMLSpanElement>(null);
@@ -66,7 +76,7 @@ export function EntityFilterPage(props: EntityFilterProps) {
   return (
     <>
       <Combo items={combo} hidden={!onVideos} actions={actions} />
-      <FilterGlassRows label="筛选与排序" topLabel="媒体与标签"
+      <FilterGlassRows label={t('catalog:catalogFilter.filterAndSort')} topLabel={t('catalog:entityFilter.mediaAndTags')}
         attrs={{ 'data-filter-frame': '', 'data-entity-filter-glass': '' }}
         topClassName="gap-1.5 overflow-visible"
         bottomClassName="min-h-12" bottomRef={bottomRow} busy={props.busy}
@@ -89,7 +99,7 @@ export function EntityFilterPage(props: EntityFilterProps) {
             </>
           ) : null}
           <div ref={scroll} data-entity-scroll="">
-            <div ref={stateRow} role="group" aria-label={online ? '状态' : '观看状态'} data-entity-states=""
+            <div ref={stateRow} role="group" aria-label={online ? t('catalog:shared.status') : t('catalog:entityFilter.watchStatus')} data-entity-states=""
               hidden={!filtered} onPointerLeave={stateGlide.leave}>
               {stateOptions.map((option) => (
                 <button key={option.k} type="button" data-entity-state={option.k} data-entity-press=""
@@ -101,26 +111,21 @@ export function EntityFilterPage(props: EntityFilterProps) {
                   {option.label}
                 </button>
               ))}
-              {!online || online.providers.length || online.tags.length ? <Sep /> : null}
+              {tagChoices.length ? <Sep /> : null}
             </div>
             {/* 标签只在作品视图出：计数数的是作品，摆到名册或照片上对不上号，点一下还会把视图拨回作品。 */}
             <div ref={tagRow} data-entity-tags="">
-              {onVideos ? tags.map((tag) => (
-                <FilterPill key={tag.k} data-entity-tag={tag.k} data-entity-press="" pressed={tag.selected}
-                  onPress={() => actions.toggleTag(tag.k)}>
-                  {tag.label}<span data-count-badge={tag.k}>{tag.n.toLocaleString()}</span>
-                </FilterPill>
-              )) : online ? <OnlineFilters head={online} actions={actions} /> : null}
+              <FilterTagStrip choices={tagChoices} onSelect={toggleTag} />
             </div>
           </div>
         </>}
-        bottom={<Head {...props} />}
+        bottom={<Head {...props} fields={fields} />}
       />
     </>
   );
 }
 
-const ONLINE_MEDIA = [['videos', '视频', 'play', 'video'], ['images', '图片', 'pics', 'image']] as const;
+const ONLINE_MEDIA = [['videos', t('catalog:shared.videos'), 'play', 'video'], ['images', t('catalog:entityFilter.images'), 'pics', 'image']] as const;
 
 /** 在线视图左端那两枚圆键，同关注页：这一屏摆视频还是图片。 */
 function OnlineMediaKeys({ head, row, glide, onMedia }: {
@@ -130,7 +135,7 @@ function OnlineMediaKeys({ head, row, glide, onMedia }: {
   onMedia(media: 'videos' | 'images'): void;
 }) {
   return (
-    <div ref={row} role="group" aria-label="在线媒体类型" data-entity-media="" data-online-media=""
+    <div ref={row} role="group" aria-label={t('catalog:entityFilter.onlineMediaType')} data-entity-media="" data-online-media=""
       onPointerLeave={glide.leave}>
       {ONLINE_MEDIA.map(([value, text, symbol, kind]) => {
         const title = `${text} ${Math.max(0, head.mediaCounts?.[value] || 0).toLocaleString()}`;
@@ -144,24 +149,12 @@ function OnlineMediaKeys({ head, row, glide, onMedia }: {
   );
 }
 
-/** 在线视图的来源站标与标签药丸，同关注页那条浮层：站标按下是只看这个来源，标签是交集。 */
-function OnlineFilters({ head, actions }: { head: EntityOnlineHead; actions: EntityFilterActions }) {
-  return (
-    <>
-      {head.providers.map(([key, label]) => (
-        <button key={key} type="button" data-follow-provider={key} data-entity-press=""
-          aria-pressed={head.provider === key} title={label} aria-label={`来源：${label}`}
-          onClick={() => actions.onlineProvider(key)} dangerouslySetInnerHTML={{ __html: sourceIcon(key) }} />
-      ))}
-      {head.providers.length && head.tags.length ? <Sep /> : null}
-      {head.tags.map((tag) => (
-        <FilterPill key={tag.k} data-follow-tag={tag.k} data-entity-press="" data-tag-cat={`r34-${tag.cat}`}
-          pressed={tag.selected} onPress={() => actions.onlineTag(tag.k)}>
-          {tag.label}{tag.n ? <span data-count-badge={tag.k}>{tag.n.toLocaleString()}</span> : null}
-        </FilterPill>
-      ))}
-    </>
-  );
+function OnlineSourceFilter({ head, onSelect, label }: { head: EntityOnlineHead; label: string; orderKey: string; onSelect(id: string): void }) {
+  return <FilterDropdown id="entity-online-source" label={label}
+    choices={head.providers.map(([id, label]) => ({ id, label, selected: head.provider === id,
+      leading: <span aria-hidden className="size-4 shrink-0 [&>img]:size-full"
+        dangerouslySetInnerHTML={{ __html: sourceIcon(id) }} /> }))}
+    onSelect={onSelect} onClear={head.provider ? () => onSelect('') : undefined} />;
 }
 
 /** 名册、视频、照片与在线是互斥视图，共用一组圆键：它们回答的是同一个问题。键名带上数目，悬停读得到。
@@ -175,9 +168,9 @@ function ViewKeys({ keys, view, row, glide, onView }: {
 }) {
   const buttons: { value: EntityView; text: string; count: number; symbol: string; kind: string }[] = [];
   if (keys.people) buttons.push({ value: 'people', text: keys.people.label, count: keys.people.count, symbol: keys.people.icon, kind: 'people' });
-  if (keys.videos) buttons.push({ value: 'videos', text: '视频', count: keys.videos.count, symbol: 'play', kind: 'video' });
-  if (keys.photos) buttons.push({ value: 'photos', text: '照片', count: keys.photos.count, symbol: 'pics', kind: 'image' });
-  if (keys.online) buttons.push({ value: 'online', text: '在线', count: keys.online.count, symbol: 'rss', kind: 'online' });
+  if (keys.videos) buttons.push({ value: 'videos', text: t('catalog:shared.videos'), count: keys.videos.count, symbol: 'play', kind: 'video' });
+  if (keys.photos) buttons.push({ value: 'photos', text: t('catalog:entityFilter.photos'), count: keys.photos.count, symbol: 'pics', kind: 'image' });
+  if (keys.online) buttons.push({ value: 'online', text: t('catalog:shared.online'), count: keys.online.count, symbol: 'rss', kind: 'online' });
   return (
     <div ref={row} role="group" aria-label={keys.label} data-entity-media="" onPointerLeave={glide.leave}>
       {buttons.map(({ value, text, count, symbol, kind }) => {
@@ -204,13 +197,13 @@ export function Combo({ items, hidden, actions }: {
           {items.map((item) => (
             <span key={`${item.kind}:${item.key}`} data-combo-chip="">
               {item.label}
-              <button type="button" aria-label={`撤掉 ${item.label}`}
+              <button type="button" aria-label={t('catalog:entityFilter.removeChip', { label: item.label })}
                 onClick={() => (item.kind === 'untag' ? actions.toggleTag(item.key) : actions.clearFilter(item.key))}>
                 ✕
               </button>
             </span>
           ))}
-          <button type="button" data-combo-clear="" onClick={actions.clearAll}>全部清除</button>
+          <button type="button" data-combo-clear="" onClick={actions.clearAll}>{t('catalog:entityFilter.clearAll')}</button>
         </>
       ) : null}
     </div>
@@ -218,20 +211,25 @@ export function Combo({ items, hidden, actions }: {
 }
 
 /** 下排：读数，加这一种视图自己的那几枚控件。名册只有读数。 */
-function Head(props: EntityFilterProps) {
+function Head(props: EntityFilterProps & { fields: ReactNode }) {
   const { view, readout, busy, video, photo, actions, helpers } = props;
   return (
     <>
       {view === 'photos' && photo?.back ? (
         <button type="button" data-photo-back="" onClick={actions.photoBack}>
-          <span className="contents" dangerouslySetInnerHTML={{ __html: icon('chevron-left') }} /><span>全部照片</span>
+          <span className="contents" dangerouslySetInnerHTML={{ __html: icon('chevron-left') }} /><span>{t('catalog:entityFilter.allPhotos')}</span>
         </button>
       ) : null}
       <Readout text={readout} busy={busy} />
       <LibraryShortcuts currentHref={() => location.pathname + location.search} />
-      {view === 'videos' && video ? <VideoControls head={video} actions={actions} /> : null}
+      {/* 查找框不跟着排序键走：筛到一部不剩时那一排收起，框还得留着改词。 */}
+      {view === 'videos' ? (
+        <FilterSearch label={t('catalog:entityFilter.search')} value={props.query}
+          onQuery={(q) => { if (q !== props.query) actions.setQuery(q) }} />
+      ) : null}
+      {view === 'videos' && video ? <VideoControls head={video} actions={actions} fields={props.fields} /> : null}
       {view === 'photos' && photo ? <PhotoControls head={photo} actions={actions} helpers={helpers} /> : null}
-      {view === 'online' && props.online ? <OnlineControls head={props.online} actions={actions} /> : null}
+      {view === 'online' && props.online ? <OnlineControls head={props.online} actions={actions} fields={props.fields} /> : null}
     </>
   );
 }
@@ -252,7 +250,7 @@ export function Segments({ name, label, value, options, onChange }: {
   name?: string; label: string; value: string; options: readonly SegmentOption[]; onChange(value: string): void;
 }) {
   return (
-    <RadioGroup name={name} aria-label={label} orientation="horizontal" value={value} onChange={onChange}
+    <GlassSegmentGroup name={name} aria-label={label} orientation="horizontal" value={value} onChange={onChange}
       data-entity-layout="" className={SEGMENTED_GLASS_TRACK}>
       {options.map(([option, text, symbol]) => {
         const Glyph = spriteGlyph(symbol);
@@ -262,66 +260,47 @@ export function Segments({ name, label, value, options, onChange }: {
           </Radio>
         );
       })}
-    </RadioGroup>
+    </GlassSegmentGroup>
   );
 }
 
 export function Shuffle({ onPress, busy = false }: { onPress(): void; busy?: boolean }) {
   return (
-    <FilterIconButton data-entity-batch="" label="换一批" busy={busy} busyStyle="strand" icon={ShuffleIcon} onPress={onPress} />
+    <FilterIconButton data-entity-batch="" label={t('catalog:entityFilter.shuffle')} busy={busy} busyStyle="strand" icon={ShuffleIcon} onPress={onPress} />
   );
 }
 
 /** 作品视图：换一批、JAV 语境下的卡片版式，排序键一律排在最末，挨着它说明的那批内容。 */
-function VideoControls({ head, actions }: { head: EntityVideoHead; actions: EntityFilterActions }) {
+function VideoControls({ head, actions, fields }: { head: EntityVideoHead; actions: EntityFilterActions; fields: ReactNode }) {
   const view = useCatalogView();
   return (
-    <span data-entity-sorts="">
+    <FilterToolbarControls tools={<>
       <Shuffle onPress={() => void actions.reshuffle()} />
       {head.jav && view === 'cards' ? (
-        <Segments label="JAV 卡片版式" value={head.jav.layout} options={head.jav.options} onChange={actions.setJavLayout} />
+        <Segments label={t('catalog:entityFilter.javCardLayout')} value={head.jav.layout} options={head.jav.options} onChange={actions.setJavLayout} />
       ) : null}
       <CatalogViewToggle />
       <FolderBrowseToggle />
-      <SortKeys sorts={head.sorts} onSort={actions.setSort} />
-    </span>
-  );
-}
-
-/** 一排排序键。方向只画在选中的那一枚上：箭头既是当前方向，也是「再点一次能翻」的唯一提示。
- *  无障碍名称播报的是点下去会得到什么，当前状态由 `aria-pressed` 与这枚箭头各自表达。 */
-export function SortKeys({ sorts, onSort }: { sorts: readonly EntitySortKey[]; onSort(key: string): void }) {
-  return (
-    <>
-      {sorts.map((sort) => {
-        return (
-          <button key={sort.key} type="button" data-entity-sort={sort.key} data-entity-press=""
-            aria-pressed={sort.pressed} aria-label={sort.ariaLabel || undefined} onClick={() => onSort(sort.key)}>
-            {sort.label}{sort.pressed && sort.dir ? <IconSwap a={SortUpIcon} b={SortDownIcon} state={sort.dir === 'asc' ? 'a' : 'b'} className="size-(--icon-inline)" /> : null}
-          </button>
-        );
-      })}
-    </>
+    </>} fields={fields} sorts={<SortKeys group={head.jav ? 'jav' : 'catalog'} sorts={head.sorts} onSort={actions.setSort} />} />
   );
 }
 
 /** 在线视图的下排，同关注页：换一批，图片墙上多图片布局与「仅显示图片」，排序键排在最末。 */
-function OnlineControls({ head, actions }: { head: EntityOnlineHead; actions: EntityFilterActions }) {
+function OnlineControls({ head, actions, fields }: { head: EntityOnlineHead; actions: EntityFilterActions; fields: ReactNode }) {
   return (
-    <span data-entity-sorts="">
+    <FilterToolbarControls tools={<>
       <Shuffle onPress={actions.onlineShuffle} />
       {head.media === 'images' ? (
         <>
-          <Segments label="图片布局" value={head.photoLayout} options={head.photoLayouts} onChange={actions.setPhotoLayout} />
-          <button type="button" data-follow-images-only="" aria-pressed={head.imagesOnly} title="仅显示图片"
-            aria-label="仅显示图片" onClick={() => actions.onlineImagesOnly(!head.imagesOnly)}>
+          <Segments label={t('catalog:entityFilter.imageLayout')} value={head.photoLayout} options={head.photoLayouts} onChange={actions.setPhotoLayout} />
+          <button type="button" data-follow-images-only="" aria-pressed={head.imagesOnly} title={t('catalog:entityFilter.imagesOnly')}
+            aria-label={t('catalog:entityFilter.imagesOnly')} onClick={() => actions.onlineImagesOnly(!head.imagesOnly)}>
             {head.imagesOnly ? <span data-view-glide="" aria-hidden="true" /> : null}
             <span className="contents" dangerouslySetInnerHTML={{ __html: icon('captions-off') }} />
           </button>
         </>
       ) : null}
-      <SortKeys sorts={head.sorts} onSort={actions.onlineSort} />
-    </span>
+    </>} fields={fields} sorts={<SortKeys group="follow" sorts={head.sorts} onSort={actions.onlineSort} />} />
   );
 }
 
@@ -341,7 +320,7 @@ function PhotoControls({ head, actions, helpers }: {
   return (
     <span data-entity-sorts="">
       {head.shuffle ? <Shuffle onPress={shuffle} busy={shuffling} /> : null}
-      <Segments label="图片布局" value={head.layout} options={head.layouts} onChange={actions.setPhotoLayout} />
+      <Segments label={t('catalog:entityFilter.imageLayout')} value={head.layout} options={head.layouts} onChange={actions.setPhotoLayout} />
       {toolsHtml ? <span ref={tools} data-entity-srctools="" dangerouslySetInnerHTML={{ __html: toolsHtml }} /> : null}
     </span>
   );

@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import httpx
 from PIL import Image
 
+from peach import interface_text
 from peach.http import HttpRequest, HttpResponse, HttpxTransport
 from peach.scraping_access import (SourceTransport, client_for, cookie_jar, describe,
                                    save, source_for, values_for)
@@ -20,6 +22,31 @@ from peach import peach_proxy
 
 
 class ScrapingAccessTests(unittest.TestCase):
+    def test_stashdb_key_is_write_only_on_source_settings(self):
+        from peach.scraping_access import describe, save, values_for
+        from peach.source_checks import check_source
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            unchecked = check_source(root, 'stashdb')
+            self.assertEqual(unchecked['results'][0]['reason'], 'not_configured')
+            metadata = save(root, 'stashdb', {'api_key': 'fixture-key'})
+            self.assertTrue(metadata['api_key_saved'])
+            self.assertNotIn('fixture-key', str(describe(root, 'stashdb')))
+            self.assertEqual(values_for(root, 'stashdb')['api_key'], 'fixture-key')
+            self.assertFalse(save(root, 'stashdb', {'revoke': True})['api_key_saved'])
+
+    def test_stashdb_redirect_does_not_forward_key_or_scene_query(self):
+        from peach.http import HttpRequest, HttpResponse
+        from peach.scraping_access import SourceTransport
+
+        transport = SourceTransport(Path('unused'))
+        with patch.object(transport, '_request',
+                          return_value=HttpResponse(307, {'location': 'https://other.invalid/graphql'}, b'')) as request:
+            with self.assertRaisesRegex(ValueError, 'StashDB'):
+                transport(HttpRequest('POST', 'https://stashdb.org/graphql', {'ApiKey': 'fixture-key'}, b'query'), 5, 4096)
+            self.assertEqual(request.call_count, 1)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -102,7 +129,7 @@ class ScrapingAccessTests(unittest.TestCase):
             record = JavBusSource().query("ABW-123", session=Session(transport))
         self.assertEqual(record.code, "ABW-123")
         self.assertEqual(record.cover_urls, ("https://www.javbus.com/imgs/cover/test.jpg",))
-        self.assertEqual(seen, ["/", "/ABW-123"])
+        self.assertEqual(seen, ["/", "/pics/cover/9paa_b.jpg", "/ABW-123"], "检查连图片主机一起问")
 
     def test_javbus_cover_language_overrides_caller_headers_without_changing_other_sources(self):
         from peach.jav_cover_fetch import _fetch
@@ -147,6 +174,29 @@ class ScrapingAccessTests(unittest.TestCase):
                 self.assertEqual(shared.call_args.kwargs["direct"], direct)
                 self.assertEqual(shared.call_args.kwargs["proxy"], proxy)
 
+    def test_the_background_browser_mode_defaults_to_a_window_and_is_read_at_launch(self):
+        """后台采集浏览器默认保留窗口；设置成无窗口后，浏览器下次拉起时读到的是新模式。"""
+        from peach.scraping_access import browser_mode, save_browser_mode
+        self.assertEqual(browser_mode(self.root), "window")
+        transport = SourceTransport(self.root)
+        self.addCleanup(transport.close)
+        with patch("peach.browser_transport.shared") as shared:
+            transport._browser_for("javten")
+        headless = shared.call_args.kwargs["headless"]
+        self.assertFalse(headless())
+        self.assertEqual(save_browser_mode(self.root, "headless"), "headless")
+        self.assertTrue(headless())
+        with self.assertRaises(ValueError):
+            save_browser_mode(self.root, "minimized")
+        self.assertEqual(browser_mode(self.root), "headless")
+        from peach.web_scraping import w_scraping_settings
+        contract = SimpleNamespace(follow_secrets_root=self.root)
+        self.assertEqual(w_scraping_settings(contract, {"browser_mode": "window"}),
+                         {"ok": True, "browser_mode": "window"})
+        self.assertEqual(q_scraping(contract, {})["browser_mode"], "window")
+        (self.root / "scraping-browser.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(browser_mode(self.root), "window", "存坏了按默认")
+
     def test_switching_networks_releases_the_previous_exit_cooldown(self):
         from peach.scraping_access import pause_source, paused_until
         pause_source(self.root, 'airav', refused=True)
@@ -174,6 +224,137 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertFalse(result["session_verified"])
         self.assertNotIn("password", json.dumps(result))
         self.assertFalse(result["results"][0]["ok"])
+
+    def test_manual_lookup_checks_the_returned_work_identity_and_title(self):
+        from peach.source_checks import LOOKUP_PROBES
+        from peach.sources.base import FailureReason, SiteRecord, SourceFailure
+        from peach.sources.dmm import MISSING
+
+        contract = SimpleNamespace(follow_secrets_root=self.root)
+        parser, code = LOOKUP_PROBES['dmm']
+        matched = SiteRecord('dmm', 'dmm-page', code, 'https://fixture.invalid', title='Fixture')
+        cases = ((matched, 'ok'), (replace(matched, code='OTHER-01'), 'parse_error'),
+                 (replace(matched, title=''), 'parse_error'),
+                 (SourceFailure(FailureReason.NOT_FOUND, MISSING), 'not_found'))
+        for output, reason in cases:
+            with self.subTest(reason=reason), patch('peach.source_checks.SourceTransport') as transport, \
+                    patch.object(parser, 'query') as query:
+                transport.return_value.return_value = HttpResponse(404, {}, b'')
+                if isinstance(output, Exception):
+                    query.side_effect = output
+                else:
+                    query.return_value = output
+                result = w_scraping_check(contract, {'source': 'dmm', 'lookup': True})['results'][-1]
+                query.assert_called_once()
+                self.assertEqual(query.call_args.args[0], code)
+                self.assertEqual((result['target'], result['reason'], result['ok']), ('lookup', reason, reason == 'ok'))
+                self.assertNotIn('fixture.invalid', str(result))
+
+    def test_javdb_session_check_uses_the_saved_cookie_and_no_other_origin(self):
+        contract = SimpleNamespace(follow_secrets_root=self.root)
+        request = {"source": "javdb", "verify_session": True}
+        with patch("peach.source_checks.SourceTransport") as factory:
+            self.assertEqual(w_scraping_check(contract, request)["results"][0]["reason"], "not_configured")
+            factory.assert_not_called()
+
+        save(self.root, "javdb", {"cookie": "session=fixture-private", "network": "direct"})
+        visited = []
+
+        def respond(outbound):
+            visited.append((str(outbound.url), outbound.headers.get("cookie")))
+            if outbound.url.host == "javdb.com":
+                return httpx.Response(302, headers={"location": "https://other.invalid/users/profile"})
+            return httpx.Response(200, text='<a href="/logout">Sign out</a>')
+
+        def mock_client(root, source, **options):
+            return client_for(root, source, transport=httpx.MockTransport(respond), **options)
+
+        with patch("peach.scraping_access.client_for", side_effect=mock_client):
+            report = w_scraping_check(contract, request)
+        self.assertEqual(visited, [("https://javdb.com/users/profile", "session=fixture-private")])
+        self.assertFalse(report["session_verified"])
+        self.assertNotIn("fixture-private", str(report))
+
+    def test_javdb_session_check_requires_an_authenticated_profile_response(self):
+        contract = SimpleNamespace(follow_secrets_root=self.root)
+        save(self.root, "javdb", {"cookie": "session=fixture"})
+        request = {"source": "javdb", "verify_session": True}
+        profile_url = "https://javdb.com/users/profile"
+        for final_url, status, html, reason in (
+            (profile_url, 200, b'<a href="/logout">Sign out</a>', "ok"),
+            (profile_url, 200, b'<form class="auth-view"><input type="password"></form>', "auth_required"),
+            (profile_url, 200, b'<div class="modal"><form class="auth-view"><input type="password"></form></div>', "unexpected_page"),
+            (profile_url, 403, b"", "unexpected_page"),
+            ("https://javdb.com/login", 200, b"", "auth_required"),
+        ):
+            with self.subTest(final_url=final_url, status=status, reason=reason), \
+                    patch("peach.source_checks.SourceTransport") as factory:
+                factory.return_value.return_value = HttpResponse(status, {}, html, final_url)
+                report = w_scraping_check(contract, request)
+                self.assertEqual(report["results"][0]["reason"], reason)
+                self.assertEqual(report["session_verified"], reason == "ok")
+
+    def test_javdb_background_retries_a_login_wall_with_the_saved_session(self):
+        save(self.root, "javdb", {"cookie": "_jdb_session=fixture-private", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        visited = []
+
+        def respond(outbound):
+            cookie = outbound.headers.get("cookie")
+            visited.append((outbound.url.path, cookie, outbound.headers.get("if-none-match")))
+            return httpx.Response(200, text=wall if outbound.url.path == "/v/restricted" and not cookie else "content")
+
+        def mock_client(root, source, **options):
+            return client_for(root, source, transport=httpx.MockTransport(respond), **options)
+
+        with patch("peach.scraping_access.client_for", side_effect=mock_client), \
+                patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER") as limiter:
+            transport = SourceTransport(self.root, javdb_account_fallback=True)
+            try:
+                restricted = HttpRequest("GET", "https://javdb.com/v/restricted", {"If-None-Match": "old"})
+                self.assertEqual(transport(restricted, 3, 4096).body, b"content")
+                public = HttpRequest("GET", "https://javdb.com/v/public", {})
+                self.assertEqual(transport(public, 3, 4096).body, b"content")
+                self.assertEqual(transport.requests, 3)
+            finally:
+                transport.close()
+            limiter.wait.assert_called_once()
+        self.assertEqual(visited, [("/v/restricted", None, "old"),
+                                   ("/v/restricted", "_jdb_session=fixture-private", None),
+                                   ("/v/public", None, None)])
+
+    def test_javdb_background_only_retries_once_for_a_rejected_session(self):
+        save(self.root, "javdb", {"cookie": "_jdb_session=fixture-rejected", "network": "direct"})
+        wall = '<form class="auth-view"><input type="password"></form>'
+        request = HttpRequest("GET", "https://javdb.com/v/restricted", {})
+
+        def mock_client(root, source, **options):
+            return client_for(root, source, transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, text=wall)), **options)
+
+        with patch("peach.scraping_access.client_for", side_effect=mock_client), \
+                patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER") as limiter:
+            transport = SourceTransport(self.root, javdb_account_fallback=True)
+            try:
+                transport(request, 3, 4096)
+                transport(request, 3, 4096)
+                self.assertEqual(transport.requests, 3)
+                limiter.wait.assert_called_once()
+                save(self.root, "javdb", {"cookie": "_jdb_session=fixture-replacement"})
+                transport(request, 3, 4096)
+                self.assertEqual(transport.requests, 5)
+            finally:
+                transport.close()
+
+    def test_javdb_background_does_not_answer_an_ip_block_with_an_account(self):
+        from peach.scraping_access import SourcePaused
+        save(self.root, "javdb", {"cookie": "_jdb_session=fixture-private"})
+        transport = SourceTransport(self.root, javdb_account_fallback=True)
+        transport.transports["javdb"] = lambda *args: HttpResponse(403, {}, b"")
+        with patch("peach.scraping_access._JAVDB_ACCOUNT_LIMITER") as limiter:
+            with self.assertRaises(SourcePaused):
+                transport(HttpRequest("GET", "https://javdb.com/v/restricted", {}), 3, 4096)
+            limiter.wait.assert_not_called()
 
     def test_the_check_tells_a_login_wall_apart_from_an_unreachable_source(self):
         """页面上要分得开三种结果，因为用户的下一步各不相同。
@@ -249,7 +430,7 @@ class ScrapingAccessTests(unittest.TestCase):
 
         「请求预算」是这个类内部的词：看到它的人在问题清单里只能读出「有个数用完了」，
         既不知道那个数归谁管，也不知道自己还要不要动手。一趟任务的用量见
-        `library_processing.MAX_SOURCE_*`。
+        `library_processing.SourceBudget`。
         """
         from peach.scraping_access import SourcePaused
         request = HttpRequest("GET", "https://javdb.com/search?q=ABW-358", {})
@@ -275,9 +456,13 @@ class ScrapingAccessTests(unittest.TestCase):
         三家并行也要 4 小时才用得完，时间不会先掐断请求数。每次约 250 KB，1 GiB 装得下。
         """
         from peach import library_processing
-        self.assertEqual(library_processing.MAX_SOURCE_REQUESTS, 6000)
-        self.assertEqual(library_processing.MAX_SOURCE_BYTES, 1024 * 1024 * 1024)
-        self.assertEqual(library_processing.MAX_SOURCE_SECONDS, 4 * 3600)
+        self.assertEqual(library_processing.SourceBudget(), library_processing.SourceBudget(
+            requests=6000, bytes=1024 * 1024 * 1024, seconds=4 * 3600))
+        # 设置里能选的档位要包含默认档：没调过的人看到的就是现在这一档。
+        self.assertEqual(library_processing.source_budget_settings({}), {
+            'sourceBudgetRequests': 6000, 'sourceBudgetHours': 4, 'sourceBudgetGigabytes': 1})
+        for key, value in library_processing.SOURCE_BUDGET_DEFAULTS.items():
+            self.assertIn(value, library_processing.SOURCE_BUDGET_CHOICES[key])
 
     def test_a_community_source_that_refuses_is_paused_as_a_whole(self):
         """javdb 超配额回 403 不带 Retry-After，接着问只会每条都再撞一次、把封期拖长。"""
@@ -332,6 +517,81 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertEqual(round(json.loads(cooldown.read_text(encoding="utf-8"))["until"] - time.time()),
                          FIRST_BLOCKED_PAUSE)
 
+    def test_a_region_page_pauses_the_source_briefly_and_says_to_change_the_exit(self):
+        """地区限制页多半回 200，交给调用方只会被读成「解不出条目」或「站上没有」。
+
+        JavDB 对日本出口回 1.8 KB 的版权说明（2026-11-08 实测），DMM 系与日本站回英文或日文的
+        地区说明。三种都整站停下，而且只停最短的一档、连撞也不翻倍：要换出口才会变，用户改完
+        代理不该再等一整天。
+        """
+        from peach.scraping_access import FIRST_BLOCKED_PAUSE, SourcePaused, SourceRefused
+        pages = {
+            "javdb": ("https://javdb.com/actors/RJM8",
+                      "<html><body>\nDue to copyright restrictions, access to this site is prohibited in "
+                      "the country where your internet is located.\n<br /><br />\n"
+                      "由於版權限制，本站禁止了你的網路所在國家的訪問。\n</body></html>"),
+            "dmm": ("https://www.dmm.co.jp/digital/videoa/-/detail/=/cid=abw00358/",
+                    "<html><body><h1>Sorry! This content is not available in your region.</h1></body></html>"),
+            "mgstage": ("https://www.mgstage.com/product/product_detail/SIRO-5000/",
+                        "<html><body><p>申し訳ございません。お住まいの地域からはご利用になれません。</p></body></html>"),
+        }
+        for source, (url, page) in pages.items():
+            with self.subTest(source=source):
+                cooldown = self.root / f"scraping-{source}.cooldown.json"
+                waits = []
+                for _ in range(2):
+                    transport = SourceTransport(self.root)
+                    transport.transports[source] = lambda *args, page=page: HttpResponse(
+                        200, {}, page.encode("utf-8"))
+                    with self.assertRaises(SourceRefused) as refused:
+                        transport(HttpRequest("GET", url, {}), 1, 100000)
+                    self.assertEqual(refused.exception.reason, "geo_restricted")
+                    self.assertIn("换一个它接受的地区的出口", str(refused.exception))
+                    record = json.loads(cooldown.read_text(encoding="utf-8"))
+                    waits.append(round(record["until"] - time.time()))
+                    cooldown.write_text(json.dumps({"until": 0, "blocks": record["blocks"]}), encoding="utf-8")
+                self.assertEqual(waits, [FIRST_BLOCKED_PAUSE, FIRST_BLOCKED_PAUSE])
+                with self.assertRaises(SourcePaused):
+                    cooldown.write_text(json.dumps({"until": time.time() + 60, "blocks": 0}),
+                                        encoding="utf-8")
+                    SourceTransport(self.root)(HttpRequest("GET", url, {}), 1, 100)
+
+    def test_a_ban_page_doubles_like_a_refusal_and_ordinary_pages_pass(self):
+        """封禁说明页按 403 那一档翻倍；正文里没有这几句话的正常页原样交回。"""
+        from peach.scraping_access import FIRST_BLOCKED_PAUSE, SourceRefused
+        cooldown = self.root / "scraping-javbus.cooldown.json"
+        request = HttpRequest("GET", "https://www.javbus.com/ABW-358", {})
+        waits = []
+        for _ in range(2):
+            transport = SourceTransport(self.root)
+            transport.transports["javbus"] = lambda *args: HttpResponse(
+                200, {}, b"<html><body>The owner of this website has banned your access.</body></html>")
+            with self.assertRaises(SourceRefused) as refused:
+                transport(request, 1, 100000)
+            self.assertEqual(refused.exception.reason, "ip_banned")
+            record = json.loads(cooldown.read_text(encoding="utf-8"))
+            waits.append(round(record["until"] - time.time()))
+            cooldown.write_text(json.dumps({"until": 0, "blocks": record["blocks"]}), encoding="utf-8")
+        self.assertEqual(waits, [FIRST_BLOCKED_PAUSE, FIRST_BLOCKED_PAUSE * 2])
+        opened = SourceTransport(self.root)
+        opened.transports["javbus"] = lambda *args: HttpResponse(200, {}, b"<html>ABW-358 page</html>")
+        self.assertEqual(opened(request, 1, 100000).status, 200)
+        self.assertFalse(cooldown.exists())
+
+    def test_a_connection_check_names_the_region_refusal(self):
+        """来源检查撞上地区限制页：细档报 `geo_restricted`，话说到「换出口」，不是「稍后重试」。"""
+        from peach.scraping_access import source_checks
+        transport = SourceTransport(self.root)
+        transport.transports["javdb"] = lambda *args: HttpResponse(
+            200, {}, "由於版權限制，本站禁止了你的網路所在國家的訪問。".encode("utf-8"))
+        with patch("peach.source_checks.SourceTransport", return_value=transport):
+            result = w_scraping_check(SimpleNamespace(follow_secrets_root=self.root),
+                                      {"source": "javdb"})["results"][0]
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["kind"], result["reason"]), ("auth", "geo_restricted"))
+        self.assertIn("换一个它接受的地区的出口", result["message"])
+        self.assertEqual(source_checks(self.root, "javdb")["connection"]["reason"], "geo_restricted")
+
     def test_community_sources_carry_the_pasted_cookie_on_public_requests(self):
         """JavBus 的年龄门和 javdb 的登录墙靠用户贴的 Cookie 过；别的来源公开采集不带会话。"""
         self.assertTrue(describe(self.root, "javdb")["accepts_cookie"])
@@ -368,7 +628,9 @@ class ScrapingAccessTests(unittest.TestCase):
         """`cf_clearance` 绑着解题那台浏览器的 UA：整站 UA 与用户的 Chrome 一致，Cookie 由用户贴，卡上不另收 UA。"""
         from peach.user_agent import USER_AGENT
         shown = save(self.root, "fc2ppvdb", {"cookie": "cf_clearance=abc"})
-        self.assertEqual(set(shown), {"source", "label", "login", "accepts_cookie", "network", "cookie_saved", "browser", "cooldown_until"})
+        self.assertEqual(set(shown), {"source", "label", "login", "accepts_cookie", "network", "cookie_saved",
+                                      "browser", "browser_login", "cooldown_until"})
+        self.assertFalse(shown["browser_login"])
         self.assertTrue(shown["cookie_saved"])
         self.assertFalse(shown["browser"], "没有浏览器的机器上这张卡照旧收 Cookie")
         for name in ("fc2ppvdb", "javten"):
@@ -424,7 +686,7 @@ class ScrapingAccessTests(unittest.TestCase):
         transport.transports["fc2ppvdb"] = unsolved
         with self.assertRaises(SourcePaused) as caught:
             transport(request, 1, 100)
-        self.assertIn("点一下验证", str(caught.exception))
+        self.assertIn("在运行 Peach 的电脑上切换到采集浏览器", str(caught.exception))
         self.assertTrue(cooldown.exists())
         cooldown.unlink()
 
@@ -485,16 +747,87 @@ class ScrapingAccessTests(unittest.TestCase):
         self.assertEqual(direct(request, 1, 100).status, 200)
         self.assertFalse(cooldown.exists())
 
+    def test_the_javdb_account_cookie_rides_only_on_requests_the_user_opened(self):
+        """后台任务匿名取 JavDB，用户点开的页面才带登录账号；JavBus 年龄门的会话照带。"""
+        from peach import scraping_access
+        save(self.root, "javdb", {"cookie": "_jdb_session=private"})
+        self.assertFalse(scraping_access.sends_cookie("javdb"))
+        self.assertTrue(scraping_access.sends_cookie("javbus"))
+        with scraping_access.with_account():
+            self.assertTrue(scraping_access.sends_cookie("javdb"))
+        self.assertFalse(scraping_access.sends_cookie("javdb"))
+        with patch.object(scraping_access, "client_for", wraps=scraping_access.client_for) as made:
+            SourceTransport(self.root)._transport_for("javdb").close()
+            with scraping_access.with_account():
+                SourceTransport(self.root)._transport_for("javdb").close()
+        self.assertEqual([call.kwargs["session"] for call in made.call_args_list], [False, True])
+        # 匿名那次撞上 403，不让人去换 Cookie：这次根本没带。
+        transport = SourceTransport(self.root)
+        transport.transports["javdb"] = lambda *args: HttpResponse(403, {}, b"")
+        with self.assertRaises(scraping_access.SourcePaused) as caught:
+            transport(HttpRequest("GET", "https://javdb.com/search?q=ABP-616&f=all", {}), 1, 100)
+        self.assertNotIn("Cookie", str(caught.exception))
+
+    def test_a_suspended_account_pauses_until_the_page_says_it_resumes(self):
+        """账号被临时停用与出口被拦分开：按页面写的恢复时刻停，提示里说停的是账号、换出口没用。"""
+        from peach.scraping_access import SourceRefused, cooldown_state
+        from datetime import datetime, timedelta, timezone
+        resume = datetime.now(timezone(timedelta(hours=8))).replace(second=0, microsecond=0) + timedelta(hours=5)
+        body = ("<html><body><div>帳號已被臨時停用：系統檢測到該帳號的瀏覽速度遠超正常用戶，判定為異常採集行為。"
+                f"將於 {resume:%Y-%m-%d %H:%M}（UTC+08:00）自動恢復。</div></body></html>").encode("utf-8")
+        save(self.root, "javdb", {"cookie": "_jdb_session=private"})
+        transport = SourceTransport(self.root)
+        transport.transports["javdb"] = lambda *args: HttpResponse(403, {}, body)
+        with self.assertRaises(SourceRefused) as caught:
+            transport(HttpRequest("GET", "https://javdb.com/search?q=ABP-616&f=all", {}), 1, 100000)
+        self.assertEqual(caught.exception.reason, "account_suspended")
+        self.assertIn("账号被临时停用", str(caught.exception))
+        self.assertIn("换出口没用", str(caught.exception))
+        # 恢复时刻说成「今晚 21:39」「明天 09:00」这类，不写月日时间戳；按显示语言渲染。
+        local = datetime.fromtimestamp(resume.timestamp())
+        self.assertIn(f" {local:%H:%M} 自动恢复", str(caught.exception))
+        self.assertNotIn(f"{local:%m-%d}", str(caught.exception))
+        self.assertTrue(caught.exception.params["time"]["code"].startswith("labels.resumeAt."))
+        until, blocks = cooldown_state(self.root, "javdb")
+        self.assertAlmostEqual(until, resume.timestamp(), delta=1)
+        self.assertEqual(blocks, 0, "账号停用不往出口封禁那档翻倍")
+
+    def test_a_resume_moment_reads_as_tonight_or_tomorrow_in_each_language(self):
+        """恢复时刻按本机时间说成今晚、明天、后天，再远带月日；英文同一句也这样说。"""
+        from datetime import datetime
+        from peach.scraping_access import resume_phrase
+        now = datetime(2026, 11, 16, 20, 0).timestamp()
+        cases = [(datetime(2026, 11, 16, 21, 39), "今晚 21:39", "at 21:39 tonight"),
+                 (datetime(2026, 11, 16, 3, 0), "今天凌晨 03:00", "at 03:00 today"),
+                 (datetime(2026, 11, 17, 9, 0), "明天 09:00", "at 09:00 tomorrow"),
+                 (datetime(2026, 11, 17, 2, 30), "明天凌晨 02:30", "at 02:30 tomorrow"),
+                 (datetime(2026, 11, 17, 22, 0), "明晚 22:00", "at 22:00 tomorrow night"),
+                 (datetime(2026, 11, 18, 8, 0), "后天 08:00", "at 08:00 the day after tomorrow"),
+                 (datetime(2026, 11, 22, 10, 5), "11月22日 10:05", "at 10:05 on 11/22")]
+        for moment, chinese, english in cases:
+            phrase = resume_phrase(moment.timestamp(), now)
+            self.assertTrue(interface_text.nested(phrase), phrase)
+            self.assertEqual(interface_text.text(f"server:{phrase['code']}", phrase["params"]), chinese)
+            self.assertEqual(interface_text.text(f"server:{phrase['code']}", phrase["params"], "en"), english)
+
     def test_a_new_cookie_lifts_the_pause_the_old_one_earned(self):
         """过期的 `cf_clearance` 撞出 403 后整站冷却；用户换了新 Cookie 就该立刻再试，不等旧账到期。"""
         from peach.scraping_access import SourcePaused
         cooldown = self.root / "scraping-javten.cooldown.json"
         request = HttpRequest("GET", "https://javten.com/search?kw=4898837", {})
+        # 没贴过 Cookie 时，裸 403 不提 Cookie。
         refused = SourceTransport(self.root)
         refused.transports["javten"] = lambda *args: HttpResponse(403, {}, b"")
         with self.assertRaises(SourcePaused) as caught:
             refused(request, 1, 100)
-        self.assertIn("更新它的 Cookie", str(caught.exception))
+        self.assertNotIn("Cookie", str(caught.exception))
+        cooldown.unlink()
+        save(self.root, "javten", {"cookie": "cf_clearance=old"})
+        refused = SourceTransport(self.root)
+        refused.transports["javten"] = lambda *args: HttpResponse(403, {}, b"")
+        with self.assertRaises(SourcePaused) as caught:
+            refused(request, 1, 100)
+        self.assertIn("Cookie 已过期", str(caught.exception))
         self.assertTrue(cooldown.exists())
         save(self.root, "javten", {"network": "peach"})
         self.assertTrue(cooldown.exists(), "只改连接方式不算换了 Cookie")
@@ -567,7 +900,7 @@ class ScrapingAccessTests(unittest.TestCase):
 
     def test_cover_failure_explains_observed_cause_without_exposing_urls(self):
         from peach.web_scraping import _fetch_cover
-        from peach.jav_cover_fetch import Unavailable
+        from peach.jav_cover_fetch import NotFound
         contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
         cases = [(403, "access_denied"), (503, "source_error"), (404, "no_candidate"), (None, "network")]
@@ -577,7 +910,7 @@ class ScrapingAccessTests(unittest.TestCase):
                     transport(HttpRequest("GET", "https://example.test/private?token=secret", {}), 1, 100)
                 except httpx.TransportError:
                     pass
-                raise Unavailable("所有渠道都没有候选")
+                raise NotFound("errors.javCoverFetch.noCandidates")
             with self.subTest(reason=reason), patch("peach.jav_cover_fetch.best_cover", side_effect=fetch), \
                     patch("peach.web_scraping.SourceTransport") as factory:
                 if status is None:
@@ -593,22 +926,83 @@ class ScrapingAccessTests(unittest.TestCase):
     def test_unreachable_dmm_image_hosts_point_at_the_connection_setting(self):
         """中国移动宽带直连 DMM 图片主机大多在握手后被断开：封面比较和连接检查都要把人
         指到 DMM / FANZA 的连接方式上，而不是说官方没有图、或让人去官网登录。"""
-        from peach.web_scraping import MOBILE_BROADBAND_HINT, _fetch_cover
-        from peach.jav_cover_fetch import HOSTS_UNREACHABLE, CoverConnectError
+        from peach.source_checks import MOBILE_BROADBAND_HINT
+        from peach.web_scraping import _fetch_cover
+        from peach.jav_cover_fetch import HOSTS_UNREACHABLE, HOSTS_UNREACHABLE_CODE, CoverConnectError
         contract = SimpleNamespace(cover_root=self.root, candidate_root=self.root,
                                    follow_secrets_root=self.root / "secrets", follow_sources_root=self.root)
-        with patch("peach.jav_cover_fetch.best_cover", side_effect=CoverConnectError(HOSTS_UNREACHABLE)), \
+        with patch("peach.jav_cover_fetch.best_cover", side_effect=CoverConnectError(HOSTS_UNREACHABLE_CODE)), \
                 patch("peach.web_scraping.SourceTransport"):
             result = _fetch_cover(contract, "ABW-232")
         self.assertEqual(result["reason"], "network")
-        self.assertIn(MOBILE_BROADBAND_HINT, result["error"])
+        self.assertEqual(result["error"], f"{HOSTS_UNREACHABLE}，未能完成封面比较；{MOBILE_BROADBAND_HINT}已有图片保留。")
+        english = "".join(interface_text.text(f"server:{part['code']}", part["params"], language="en")
+                          for part in result["error_parts"])
+        self.assertEqual(english, "Can't connect to any official image host, so the cover comparison didn't finish. "
+                                  "On China Mobile broadband, direct connections to DMM image hosts are often dropped "
+                                  "after the handshake; set the DMM / FANZA connection to the Peach proxy. "
+                                  "The existing image was kept.")
         with patch("peach.source_checks.SourceTransport") as factory:
             factory.return_value.side_effect = httpx.ConnectError("EOF occurred in violation of protocol")
             checks = {item["label"]: item for item in
                       w_scraping_check(SimpleNamespace(follow_secrets_root=self.root), {"source": "dmm"})["results"]}
-        self.assertIn(MOBILE_BROADBAND_HINT, checks["高清图片 CDN"]["message"])
+        self.assertIn(MOBILE_BROADBAND_HINT, checks["图片 CDN"]["message"])
         self.assertNotIn(MOBILE_BROADBAND_HINT, checks["来源页面"]["message"])
+        cdn = checks["图片 CDN"]
+        self.assertEqual((cdn["target"], checks["来源页面"]["target"]), ("cdn", "page"))
+        self.assertEqual(interface_text.text(f"server:{cdn['label_code']}", language="en"), "Image CDN")
+        self.assertEqual(interface_text.text(f"server:{cdn['message_code']}", cdn["message_params"], language="en"),
+                         "Can't connect. On China Mobile broadband, direct connections to DMM image hosts are often "
+                         "dropped after the handshake; set the DMM / FANZA connection to the Peach proxy.")
 
+
+    def test_the_dmm_check_asks_the_catalog_api_instead_of_the_age_gated_home_page(self):
+        """DMM 首页 301 到 fanza.jp 再落到年龄确认页，按首页查永远是「要登录」（#144）；采集走的是
+        不设年龄门的 GraphQL 接口，检查问它。"""
+        sent = []
+
+        def respond(request, timeout, max_bytes):
+            sent.append(request)
+            if request.url.startswith("https://api.video.dmm.co.jp/"):
+                return HttpResponse(200, {"content-type": "application/json"},
+                                    b'{"data":{"__typename":"Query"}}', request.url)
+            buffer = io.BytesIO()
+            Image.new("RGB", (800, 538)).save(buffer, format="JPEG")
+            return HttpResponse(206, {"content-type": "image/jpeg"}, buffer.getvalue(), request.url)
+
+        with patch("peach.source_checks.SourceTransport") as factory:
+            factory.return_value.side_effect = respond
+            checks = {item["target"]: item for item in
+                      w_scraping_check(SimpleNamespace(follow_secrets_root=self.root), {"source": "dmm"})["results"]}
+        self.assertEqual((checks["page"]["ok"], checks["page"]["reason"]), (True, "ok"))
+        self.assertEqual((sent[0].method, sent[0].url), ("POST", "https://api.video.dmm.co.jp/graphql"))
+        self.assertTrue(checks["cdn"]["ok"])
+
+    def test_each_source_with_a_fixed_image_host_checks_it_and_the_rest_say_not_checked(self):
+        """页面与图片主机分开报（#377）：有固定图片主机的来源各查一张那台主机上的图，只取前 64 KB；
+        没有的标「未检查」，全部检查里归到「跳过」，不算失败；DMM 以外的图片主机连不上不附移动宽带那句。"""
+        from peach.source_checks import IMAGE_PROBES, MOBILE_BROADBAND_HINT, check_source
+        from peach.source_preflight import outcome
+        self.assertTrue({"dmm", "r18dev", "javdb", "javbus", "mgstage"} <= set(IMAGE_PROBES))
+        sent = []
+
+        def respond(request, timeout, max_bytes):
+            sent.append(request)
+            if "jdbstatic" in request.url:
+                raise httpx.ConnectError("connection reset")
+            return HttpResponse(200, {"content-type": "text/html"}, b"<html><title>ok</title></html>", request.url)
+
+        with patch("peach.source_checks.SourceTransport") as factory:
+            factory.return_value.side_effect = respond
+            javdb = {item["target"]: item for item in check_source(self.root, "javdb")["results"]}
+            avbase = {item["target"]: item for item in check_source(self.root, "avbase")["results"]}
+        self.assertEqual([request.url for request in sent if "jdbstatic" in request.url], [IMAGE_PROBES["javdb"]])
+        self.assertEqual(sent[1].headers.get("Range"), "bytes=0-65535")
+        self.assertEqual((javdb["cdn"]["ok"], outcome(javdb["cdn"])), (False, "network"))
+        self.assertNotIn(MOBILE_BROADBAND_HINT, javdb["cdn"]["message"])
+        self.assertEqual((avbase["page"]["ok"], avbase["cdn"]["kind"], outcome(avbase["cdn"])), (True, "unchecked", "skipped"))
+        self.assertFalse(any("avbase" not in request.url and "jdbstatic" not in request.url and "javdb" not in request.url
+                             for request in sent), "没有固定图片主机的来源图片那一跳不发请求")
 
 class BrowserFallbackTests(unittest.TestCase):
     """登记了 `browser_fallback` 的来源（minnano-av）：HTTP 客户端被拦时由本机浏览器验证一页，
@@ -803,7 +1197,7 @@ class SourcePreflightTests(unittest.TestCase):
         def check(root, source, **options):
             self.assertTrue(options['preflight'])
             return {'results': [{'label': '来源页面', 'ok': source == 'dmm'},
-                                {'label': '高清图片 CDN', 'ok': False, 'reason': 'network'}]}
+                                {'label': '图片 CDN', 'ok': False, 'reason': 'network'}]}
         with patch('peach.source_preflight.check_source', side_effect=check) as checked:
             result = check_sources(Path('/unused'), ['dmm', 'javdb', 'dmm'])
         self.assertEqual(checked.call_count, 2)

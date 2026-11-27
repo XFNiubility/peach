@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from peach import data_storage, distribution, settings_file
+from peach.user_messages import UserValueError
 
 
 def write(path: Path, size: int = 10) -> Path:
@@ -61,10 +62,15 @@ class DataStorageTests(unittest.TestCase):
         write(self.data / "generated" / "covers" / "ABC-001.jpg", 60)
         write(self.data / "generated" / "review.csv", 3)
         write(self.data / "sources" / "taste-history" / "history.sqlite", 9)
+        write(self.data / "sources" / "follow" / "provider" / "entry" / "snapshot.raw", 16)
+        write(self.data / "sources" / "library-metadata" / "snapshot.json", 17)
+        write(self.data / "sources" / "metadata" / "javinizer-go" / "snapshot.json", 4)
+        write(self.data / "sources" / "k-mib" / "snapshot.json", 6)
         write(self.data / "logs" / "tray.log", 4)
         write(self.data / "logs" / "tray.until-20260101.log", 6)
         write(self.data / "logs" / "crash-123.log", 2)
         write(self.data / "state" / "job-recovery" / "scan.json", 11)
+        write(self.data / "state" / "project-context" / "release" / "artifact.zip", 18)
         write(self.data / "review" / "names.csv", 12)
         write(self.data / "archive" / "old.csv", 13)
         write(self.data / "tools" / "ffmpeg" / "ffmpeg.exe", 14)
@@ -76,6 +82,9 @@ class DataStorageTests(unittest.TestCase):
         groups = usage["categories"]
 
         self.assertEqual(groups["records"], {"bytes": 36, "files": 3, "reclaimable": 0})
+        self.assertEqual(groups["project_archives"], {"bytes": 18, "files": 1, "reclaimable": 0})
+        self.assertEqual(groups["follow_snapshots"], {"bytes": 16, "files": 1, "reclaimable": 0})
+        self.assertEqual(groups["source_snapshots"], {"bytes": 27, "files": 3, "reclaimable": 0})
         self.assertEqual(groups["tools"]["bytes"], 14)
         self.assertEqual(groups["accounts"]["bytes"], 15)
         self.assertTrue(reports)
@@ -94,6 +103,20 @@ class DataStorageTests(unittest.TestCase):
         self.assertEqual(groups["downloads"]["reclaimable"], 0)
         self.assertEqual(usage["total_files"], sum(item["files"] for item in groups.values()))
         self.assertEqual(usage["root"], str(self.data))
+        self.assertEqual(usage["total_bytes"], sum(item["bytes"] for item in groups.values()))
+
+    def test_usage_from_before_the_category_split_is_not_relabelled(self):
+        config = self.config()
+        write(self.data / "sources" / "follow" / "snapshot.raw", 20)
+        usage = data_storage.measure(config)
+        usage_file = config.directory("state") / data_storage.USAGE_NAME
+        usage_file.write_text(json.dumps(usage), encoding="utf-8")
+        self.assertEqual(data_storage.read_usage(config), usage)
+
+        del usage["category_version"]
+        usage["categories"]["sources"] = usage["categories"].pop("follow_snapshots")
+        usage_file.write_text(json.dumps(usage), encoding="utf-8")
+        self.assertIsNone(data_storage.snapshot(config)["usage"])
 
     def test_cleaning_removes_only_rebuildable_files(self):
         config = self.config()
@@ -192,6 +215,71 @@ class DataStorageTests(unittest.TestCase):
         self.assertEqual(settings_file.discover_data_root(environ={settings_file.DATA_ROOT_ENV: str(self.data)}),
                          (bootstrap, True))
 
+    def test_cold_start_finds_a_default_data_root_renamed_before_the_locators_were_written(self):
+        snapshot = self.data / "generated" / "snapshots" / "preview.jpg"
+        make_ledger(self.data / "database" / "ledger.db", snapshot=str(snapshot))
+        write(snapshot)
+        target = self.base / "new" / "peach-data"
+        config = self.config()
+
+        def interrupt_after_rename(source, destination):
+            os.rename(source, destination)
+            raise KeyboardInterrupt
+
+        with patch.object(data_storage, "_rename", side_effect=interrupt_after_rename), \
+                self.assertRaises(KeyboardInterrupt):
+            data_storage.relocate(config, target, bootstrap=self.data)
+        self.assertFalse(self.data.exists())
+        self.assertTrue((target / "config.toml").is_file())
+
+        with patch.object(distribution, "standalone", return_value=False):
+            cold = settings_file.load_config(project_root=self.data.parent / "Peach", environ={})
+        self.assertEqual(cold.data_root, target)
+        self.assertEqual(self.config().data_root, target)
+        database = target / "database" / "ledger.db"
+        connection = sqlite3.connect(database)
+        try:
+            path = connection.execute("SELECT snapshot_path FROM asset WHERE id=1").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(path, str(target / snapshot.relative_to(self.data)))
+        self.assertTrue(Path(path).is_file())
+        self.assertFalse(settings_file.relocation_record(self.data).exists())
+        self.assertFalse(settings_file.relocation_record(target).exists())
+
+    def test_locator_write_failure_restarts_from_the_new_root_and_recovers_on_cold_start(self):
+        make_ledger(self.data / "database" / "ledger.db")
+        bootstrap = self.base / "default" / "peach-data"
+        target = self.base / "new" / "peach-data"
+        request = self.request_file(target)
+        started = []
+        original_write = data_storage.atomic_write_text
+
+        def fail_default_locator(path, text, **kwargs):
+            if path == bootstrap / "state" / settings_file.DATA_ROOT_LOCATION:
+                raise PermissionError("locator write was refused")
+            return original_write(path, text, **kwargs)
+
+        with patch.object(data_storage, "atomic_write_text", side_effect=fail_default_locator), \
+                patch.object(data_storage, "_startup", return_value=None), \
+                patch.object(data_storage, "_bootstrap", return_value=bootstrap), \
+                self.assertLogs("peach.data_storage", "WARNING"):
+            code = data_storage.apply(request, None, environ={}, start=lambda _exe, env: started.append(env))
+        self.assertEqual(code, 0)
+        self.assertEqual(started[0][settings_file.DATA_ROOT_ENV], str(target))
+        self.assertFalse(self.data.exists())
+        self.assertTrue(settings_file.relocation_record(bootstrap).is_file())
+        self.assertTrue((target / "database" / "ledger.db").is_file())
+
+        with patch.object(distribution, "standalone", return_value=False):
+            cold = settings_file.load_config(project_root=bootstrap.parent / "Peach", environ={})
+        self.assertEqual(cold.data_root, target)
+        self.assertEqual(self.config().data_root, target)
+        self.assertEqual(data_storage.read_result(cold)["state"], "done")
+        self.assertEqual((bootstrap / "state" / settings_file.DATA_ROOT_LOCATION).read_text(encoding="utf-8"),
+                         str(target))
+        self.assertFalse(settings_file.relocation_record(bootstrap).exists())
+
     def test_incomplete_copy_is_discarded_and_the_source_stays_in_use(self):
         make_ledger(self.data / "database" / "ledger.db")
         write(self.data / "generated" / "covers" / "ABC-001.jpg")
@@ -228,12 +316,12 @@ class DataStorageTests(unittest.TestCase):
         def rename_once(source, destination):
             calls.append(destination)
             if len(calls) > 1:
-                raise OSError("拒绝访问")
+                raise OSError("Access is denied")
             os.rename(source, destination)
 
-        with patch.object(data_storage, "rewrite_ledger_paths", side_effect=RuntimeError("数据库被占用")), \
+        with patch.object(data_storage, "rewrite_ledger_paths", side_effect=RuntimeError("database is locked")), \
                 patch.object(data_storage, "_rename", side_effect=rename_once), \
-                self.assertRaisesRegex(data_storage.MovedWithoutRewrite, "数据库被占用"):
+                self.assertRaisesRegex(data_storage.MovedWithoutRewrite, "database is locked"):
             data_storage.relocate(self.config(), target, bootstrap=self.base / "default")
         self.assertTrue((target / "database" / "ledger.db").is_file())
         self.assertEqual((self.base / "default" / "state" / settings_file.DATA_ROOT_LOCATION).read_text(encoding="utf-8"),
@@ -295,17 +383,15 @@ class DataStorageTests(unittest.TestCase):
         self.assertFalse(request.exists())
 
     def test_request_needs_a_measurement_and_room_on_the_target_disk(self):
-        from peach.storage_budget import layout
         config = self.config()
         target = self.base / "new" / "peach-data"
-        with patch.object(data_storage, "availability", return_value=(True, "")), \
+        with patch.object(data_storage, "blocked", return_value=""), \
                 patch("peach.standalone_update.public", return_value={"state": "idle"}):
             with self.assertRaisesRegex(ValueError, "请先统计"):
                 data_storage.request(config, str(target))
             (self.data / "state").mkdir(exist_ok=True)
             (self.data / "state" / data_storage.USAGE_NAME).write_text(json.dumps(
-                {"root": str(self.data), "total_bytes": 1 << 50,
-                 "layout": layout(config)}), encoding="utf-8")
+                {**data_storage.measure(config), "total_bytes": 1 << 50}), encoding="utf-8")
             with patch.object(data_storage, "_same_volume", return_value=False), \
                     self.assertRaisesRegex(ValueError, "剩余"):
                 data_storage.request(config, str(target))
@@ -416,7 +502,7 @@ class DataStorageTests(unittest.TestCase):
         request = self.request_file(self.base / "new" / "peach-data")
         tray = self.tray()
 
-        _transfer, release = self.poll_with(tray, Mock(side_effect=OSError("找不到 Peach.exe")))
+        _transfer, release = self.poll_with(tray, Mock(side_effect=OSError("Peach.exe not found")))
 
         release.assert_called_once()
         self.assertEqual(release.call_args.args[1], "token-1")
@@ -424,7 +510,7 @@ class DataStorageTests(unittest.TestCase):
         tray.exit.assert_not_called()
         result = data_storage.read_result(self.config())
         self.assertEqual(result["state"], "error")
-        self.assertIn("找不到 Peach.exe", result["message"])
+        self.assertIn("Peach.exe not found", result["message"])
 
     def test_storage_routes_validate_categories_and_report_target_errors_by_field(self):
         from fastapi import FastAPI
@@ -437,7 +523,7 @@ class DataStorageTests(unittest.TestCase):
         config = self.config()
         with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 123)) as client, \
                 patch.object(settings_file, "load_config", return_value=config), \
-                patch.object(data_storage, "availability", return_value=(True, "")), \
+                patch.object(data_storage, "blocked", return_value=""), \
                 patch("peach.standalone_update.public", return_value={"state": "idle"}):
             snapshot = client.get("/api/configuration/storage").json()
             self.assertEqual((snapshot["data_root"], snapshot["usage"]), (str(self.data), None))
@@ -449,7 +535,7 @@ class DataStorageTests(unittest.TestCase):
                 detected = client.get('/api/configuration/storage/external-cache')
                 self.assertEqual(detected.json(), {'path': str(self.base / 'cache')})
                 read.assert_called_once_with(config)
-            with patch('peach.storage_external_cache.read', side_effect=ValueError('需要查看系统设置权限')):
+            with patch('peach.storage_external_cache.read', side_effect=UserValueError('errors.storageExternalCache.tokenNeedsPermission')):
                 self.assertEqual(client.get('/api/configuration/storage/external-cache').status_code, 400)
             self.assertEqual(client.post('/api/configuration/storage/policy', json={'cache_max_gib': True}).status_code, 400)
             self.assertEqual(client.post('/api/configuration/storage/policy', json={'data_max_gib': 32},
@@ -562,8 +648,8 @@ class CapacityProtectionTests(unittest.TestCase):
         second = replace(self.config, directories={'generated': str(self.root / 'second-cache')})
         policy = self.budget.StoragePolicy(cache_max_gib=100)
         with patch.object(self.budget, 'allocated_bytes', side_effect=lambda _path, info: info.st_size):
-            self.assertEqual(self.budget._measure(first, policy)['cache_bytes'], 7)
-            self.assertEqual(self.budget._measure(second, policy)['cache_bytes'], 19)
+            self.assertEqual(self.budget._measure_part(first, policy, "cache")['cache_bytes'], 7)
+            self.assertEqual(self.budget._measure_part(second, policy, "cache")['cache_bytes'], 19)
 
     def test_copied_usage_and_pause_receipts_are_not_reused_after_manual_migration(self):
         measured = data_storage.measure(self.config)
@@ -584,11 +670,11 @@ class CapacityProtectionTests(unittest.TestCase):
         policy = self.budget.StoragePolicy(cache_max_gib=100)
         with patch.object(self.budget, 'layout', return_value={'mount': 1}), \
                 patch.object(self.budget, 'cache_roots', return_value=[]) as roots:
-            self.budget._measure(self.config, policy)
+            self.budget._measure_part(self.config, policy, 'cache')
             roots.assert_called_once()
         with patch.object(self.budget, 'layout', return_value={'mount': 2}), \
                 patch.object(self.budget, 'cache_roots', return_value=[]) as roots:
-            self.budget._measure(self.config, policy)
+            self.budget._measure_part(self.config, policy, 'cache')
             roots.assert_called_once()
 
     def test_directory_alias_retargeting_keeps_configuration_and_invalidates_old_usage(self):
@@ -619,7 +705,7 @@ class CapacityProtectionTests(unittest.TestCase):
                 'managed_cache_bytes': 1, 'external_cache_bytes': None}), \
                 patch.object(self.budget, 'layout', side_effect=[{'mount': 1}, {'mount': 2}]), \
                 self.assertRaisesRegex(OSError, '统计期间发生变化'):
-            self.budget._measure(self.config, policy)
+            self.budget._measure_part(self.config, policy, 'cache')
 
     def test_manual_cleanup_preserves_linked_directories_inside_cache(self):
         retained = write(self.root / 'retained/source.mp4', 19)
@@ -644,7 +730,7 @@ class CapacityProtectionTests(unittest.TestCase):
         self.addCleanup(lambda: external.rmdir() if external.exists() else None)
         self.policy(external_cache_path=str(external))
         external.rmdir()
-        with patch.object(self.budget, '_disks', side_effect=lambda config, policy: self.real_disks(config, policy)), \
+        with patch.object(self.budget, '_disks', side_effect=lambda config, policy, **kw: self.real_disks(config, policy, **kw)), \
                 self.assertRaisesRegex(DiskSpaceDenied, '迁移后请更新'):
             self.budget.CapacityGuard(self.config).check(force=True)
 
@@ -659,8 +745,8 @@ class CapacityProtectionTests(unittest.TestCase):
     def test_disabled_protection_preserves_limits_and_skips_disk_scans_and_cleaning(self):
         self.policy(enabled=False, minimum_free_gib=8, data_max_gib=80, cache_max_gib=20)
         with patch.object(self.budget, '_disks', side_effect=AssertionError('保护已关闭')), \
-                patch.object(self.budget, '_measure', side_effect=AssertionError('保护已关闭')), \
-                patch.object(self.budget, '_clean_thumbnails', side_effect=AssertionError('保护已关闭')):
+                patch.object(self.budget, '_measure_part', side_effect=AssertionError('保护已关闭')), \
+                patch.object(self.budget, '_clean_rebuildable', side_effect=AssertionError('保护已关闭')):
             result = self.budget.CapacityGuard(self.config).check(force=True, required_bytes=999999)
         self.assertFalse(result['paused'])
         policy = self.budget.load_policy(self.config)
@@ -721,6 +807,7 @@ class CapacityProtectionTests(unittest.TestCase):
         guard = self.budget.CapacityGuard(self.config)
         with patch.object(self.budget, 'GIB', 1024), \
                 patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
             with self.assertRaises(DiskSpaceDenied):
                 guard.check(force=True)
             data_storage.clean(self.config, 'playback')
@@ -733,14 +820,38 @@ class CapacityProtectionTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        # 前台检查在余量不足时会排后台清理，它往 state/ 写记录；删临时目录前先等它收尾。
+        self.addCleanup(self.join_background)
         self.config = settings_file.PeachConfig(self.root, self.root / 'config.toml')
         self.root.joinpath('state').mkdir()
-        self.budget._SCANS.clear()
-        self.addCleanup(self.budget._SCANS.clear)
+        self.budget.invalidate_measurements()
+        self.addCleanup(self.budget.invalidate_measurements)
+        # 请求只排后台统计；用例需要读数时显式调用 refresh_usage，避免后台线程与补丁交错。
+        self.real_refresh = storage_budget._refresh_in_background
+        refresh = patch.object(self.budget, '_refresh_in_background')
+        self.background = refresh.start()
+        self.addCleanup(refresh.stop)
+        # 磁盘读数默认是两块各剩 100 GiB 的盘，不读本机；要看真实磁盘的用例用 `self.real_disks`。
         free = 100 * self.budget.GIB
         self.disks = patch.object(self.budget, '_disks', return_value=[('system', free, free * 2), ('data', free, free * 2)])
         self.disks.start()
         self.addCleanup(self.disks.stop)
+        # 样本文件刚写出来，用例里不按「最近用过」跳过；进程启动延迟也不等。
+        for name in ('RECENT_SECONDS', 'DATA_START_DELAY'):
+            delay = patch.object(self.budget, name, 0)
+            delay.start()
+            self.addCleanup(delay.stop)
+
+    @staticmethod
+    def join_background():
+        for thread in threading.enumerate():
+            if thread.name.startswith(('PeachCapacityClean', 'PeachCapacityMeasure')):
+                thread.join(10)
+
+    def join_cleaning(self):
+        for thread in threading.enumerate():
+            if thread.name == 'PeachCapacityClean':
+                thread.join(10)
 
     def policy(self, **changes):
         from dataclasses import asdict
@@ -762,10 +873,12 @@ class CapacityProtectionTests(unittest.TestCase):
         (self.root / 'state' / self.budget.POLICY_NAME).write_text('{broken', encoding='utf-8')
         with self.assertRaisesRegex(DiskSpaceDenied, '设置未取得'):
             self.budget.CapacityGuard(self.config).check(force=True)
-        (self.root / 'state' / self.budget.POLICY_NAME).unlink()
-        with patch.object(self.budget, '_measure', side_effect=PermissionError('denied')), \
-                self.assertRaisesRegex(DiskSpaceDenied, 'denied'):
-            self.budget.CapacityGuard(self.config).check(force=True)
+        self.policy(data_max_gib=1)
+        with patch.object(self.budget, 'data_usage', side_effect=PermissionError('denied')):
+            with self.assertRaises(PermissionError):
+                self.budget.refresh_usage(self.config)
+            with self.assertRaisesRegex(DiskSpaceDenied, 'denied'):
+                self.budget.CapacityGuard(self.config).check(force=True)
 
     def test_either_system_or_data_disk_low_space_refuses_work(self):
         from peach.jobs import DiskSpaceDenied
@@ -783,12 +896,14 @@ class CapacityProtectionTests(unittest.TestCase):
         video = write(cache / 'cache', 1024 * 1024)
         self.policy(external_cache_path=str(cache), external_cache_max_gib=1)
         with patch.object(self.budget, 'allocated_bytes', return_value=32):
+            self.budget.refresh_usage(self.config)
             result = self.budget.CapacityGuard(self.config).check(force=True)
         self.assertEqual(result['external_cache_bytes'], 32)
-        self.budget._SCANS.clear()
-        with patch.object(self.budget, 'allocated_bytes', return_value=2 * self.budget.GIB), \
-                self.assertRaisesRegex(DiskSpaceDenied, '外部缓存'):
-            self.budget.CapacityGuard(self.config).check(force=True)
+        self.budget.invalidate_measurements()
+        with patch.object(self.budget, 'allocated_bytes', return_value=2 * self.budget.GIB):
+            self.budget.refresh_usage(self.config)
+            with self.assertRaisesRegex(DiskSpaceDenied, '外部缓存'):
+                self.budget.CapacityGuard(self.config).check(force=True)
         self.assertTrue(video.is_file())
 
     def test_cleanup_removes_signed_local_derivatives_and_preserves_every_other_category(self):
@@ -804,24 +919,219 @@ class CapacityProtectionTests(unittest.TestCase):
         # 小文件按同一单位缩放触发预算，避免测试写入 GiB 级样本。
         with patch.object(self.budget, 'GIB', 1024), \
                 patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
             result = self.budget.CapacityGuard(self.config).check(force=True)
         self.assertFalse(result['paused'])
         self.assertFalse(thumbnail.exists())
         self.assertFalse(Path(str(thumbnail) + '.rule').exists())
         self.assertTrue(all(path.is_file() for path in protected))
 
+    def test_over_limit_cleans_segments_then_the_oldest_transcode_and_keeps_writes_in_progress(self):
+        def aged(path, mtime):
+            os.utime(path, (mtime, mtime))
+            return path
+        writing = aged(write(self.root / 'generated/transcodes/1-old.0123abcd.tmp.mp4', 2048), 100)
+        oldest = aged(write(self.root / 'generated/transcodes/1-old.mp4', 2048), 200)
+        segment = aged(write(self.root / 'generated/stream-segments/2/key/0.ts', 2048), 300)
+        newest = aged(write(self.root / 'generated/transcodes/3-new.mp4', 2048), 400)
+        download = aged(write(self.root / 'generated/covers/source.jpg', 2048), 50)
+        # 共 8 KB、上限 5 KB：差 3 KB。分段重建最便宜先清，再清最久没用的转码副本。
+        self.policy(cache_max_gib=5)
+        with patch.object(self.budget, 'GIB', 1024), \
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
+            result = self.budget.CapacityGuard(self.config).check(force=True)
+            again = self.budget.CapacityGuard(self.config).check(force=True)
+        self.assertFalse(result['paused'])
+        self.assertEqual(result['freed_bytes'], 4096)
+        self.assertFalse(segment.exists())
+        self.assertFalse(oldest.exists())
+        self.assertTrue(all(path.is_file() for path in (writing, newest, download)))
+        # 清理量记进最近读数，下一次后台统计前不会再清一轮。
+        self.assertEqual(again['freed_bytes'], 0)
+        self.assertFalse(again['paused'])
+
     def test_unreclaimable_usage_pauses_and_saved_limit_change_applies_without_restart(self):
         from peach.jobs import DiskSpaceDenied
-        cached = write(self.root / 'generated/transcodes/1-fingerprint.mp4', 2048)
-        self.policy(cache_max_gib=1)
+        ledger = write(self.root / 'database/ledger.db', 2048)
+        self.policy(data_max_gib=1)
         guard = self.budget.CapacityGuard(self.config)
         with patch.object(self.budget, 'GIB', 1024), \
                 patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
-            with self.assertRaisesRegex(DiskSpaceDenied, 'Peach 缓存'):
+            self.budget.refresh_usage(self.config)
+            with self.assertRaisesRegex(DiskSpaceDenied, 'Peach 数据'):
                 guard.check(force=True)
-            self.policy(cache_max_gib=3)
+            # 只改上限数值不作废读数，新上限立刻按原读数生效。
+            self.policy(data_max_gib=64)
             self.assertFalse(guard.check(force=True)['paused'])
-        self.assertTrue(cached.exists())
+            self.assertIsNotNone(guard.check(force=True)['data_bytes'])
+        self.assertTrue(ledger.exists())
+
+    def test_requests_read_the_last_background_count_and_never_walk_directories(self):
+        from peach.jobs import DiskSpaceDenied
+        write(self.root / 'database/ledger.db', 2048)
+        self.policy(data_max_gib=1, auto_clean=False)
+        guard = self.budget.CapacityGuard(self.config)
+        with patch.object(self.budget, 'GIB', 1024), \
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            with patch.object(self.budget, '_files', side_effect=AssertionError('请求不能展开目录')):
+                first = guard.check(force=True)
+                guard.check(force=True)
+            # 还没有读数时放行并排一次后台统计，同一间隔内不重复排。
+            self.assertFalse(first['paused'])
+            self.assertIsNone(first['data_bytes'])
+            self.assertEqual(self.background.call_count, 1)
+            self.budget.refresh_usage(self.config)
+            with patch.object(self.budget, '_files', side_effect=AssertionError('请求不能展开目录')), \
+                    self.assertRaisesRegex(DiskSpaceDenied, 'Peach 数据'):
+                guard.check(force=True)
+
+    def test_background_count_publishes_a_reading_and_reruns_after_the_interval(self):
+        write(self.root / 'database/ledger.db', 7)
+        policy = self.policy(data_max_gib=1)
+        clock = [1_800_000_000.0]
+        with patch.object(self.budget.time, 'time', side_effect=lambda: clock[0]), \
+                patch.object(self.budget, 'data_roots', return_value=[self.root / 'database']), \
+                patch.object(self.budget, 'allocated_bytes', return_value=7):
+            self.assertIsNone(self.budget.latest_usage(self.config, policy)['data_bytes'])
+            self.assertEqual(self.background.call_args.args[2], 'data')
+            self.real_refresh(self.config, policy, 'data')
+            for thread in threading.enumerate():
+                if thread.name.startswith('PeachCapacityMeasure'):
+                    thread.join(10)
+            self.assertEqual(self.budget.latest_usage(self.config, policy)['data_bytes'], 7)
+            self.assertEqual(self.background.call_count, 1)
+            clock[0] += self.budget.REFRESH_SECONDS['data']
+            self.budget.latest_usage(self.config, policy)
+        self.assertEqual(self.background.call_count, 2)
+
+    def test_cache_and_data_are_counted_on_their_own_intervals(self):
+        policy = self.policy(data_max_gib=1, cache_max_gib=1)
+        clock = [1_800_000_000.0]
+        with patch.object(self.budget.time, 'time', side_effect=lambda: clock[0]), \
+                patch.object(self.budget, 'data_usage', return_value=5), \
+                patch.object(self.budget, 'cache_usage',
+                             return_value={'managed_cache_bytes': 3, 'external_cache_bytes': None}):
+            self.budget.refresh_usage(self.config)
+            self.assertEqual(self.budget.latest_usage(self.config, policy)['data_bytes'], 5)
+            self.background.assert_not_called()
+            clock[0] += self.budget.REFRESH_SECONDS['cache']
+            self.budget.latest_usage(self.config, policy)
+        self.assertEqual([call.args[2] for call in self.background.call_args_list], ['cache'])
+
+    def test_readings_survive_a_restart_and_are_shared_through_the_state_directory(self):
+        policy = self.policy(data_max_gib=1)
+        with patch.object(self.budget, 'data_usage', return_value=11):
+            self.budget.refresh_usage(self.config)
+        # 模拟重启：内存清空，状态目录里的读数还在。
+        with self.budget._REFRESH_GUARD:
+            self.budget._READINGS.clear()
+            self.budget._STARTED.clear()
+        with patch.object(self.budget, 'data_usage', side_effect=AssertionError('重启后不重新统计')):
+            self.assertEqual(self.budget.latest_usage(self.config, policy)['data_bytes'], 11)
+        self.background.assert_not_called()
+        self.budget.invalidate_measurements(self.config)
+        self.assertIsNone(self.budget.latest_usage(self.config, policy)['data_bytes'])
+
+    def test_a_count_finished_after_a_cleanup_is_not_published(self):
+        policy = self.policy(data_max_gib=1)
+        def changed_midway(*_args):
+            self.budget.invalidate_measurements(self.config)
+            return {'data_bytes': 9}
+        with patch.object(self.budget, '_measure_part', side_effect=changed_midway):
+            self.budget.refresh_usage(self.config)
+        self.assertIsNone(self.budget.latest_usage(self.config, policy)['data_bytes'])
+
+    def test_playback_guard_cleans_over_limit_but_only_low_disk_refuses(self):
+        from peach.jobs import DiskSpaceDenied
+        write(self.root / 'database/ledger.db', 4096)
+        cached = write(self.root / 'generated/transcodes/1-old.mp4', 2048)
+        self.policy(data_max_gib=1)
+        playback = self.budget.CapacityGuard(self.config, foreground=True)
+        with patch.object(self.budget, 'GIB', 1024), \
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
+            walkers, files = [], self.budget._files
+
+            def walk(*args, **kwargs):
+                walkers.append(threading.get_ident())
+                return files(*args, **kwargs)
+            with patch.object(self.budget, '_files', side_effect=walk):
+                result = playback.check(force=True)
+                self.join_cleaning()
+            # 播放请求只排后台清理，本身不走缓存目录；后台清理线程什么时候开始走不由请求决定。
+            self.assertNotIn(threading.get_ident(), walkers)
+            self.assertTrue(walkers)
+            # 数据超限：后台清了缓存，仍超限也照常播放；前台不写状态文件。
+            self.assertFalse(cached.exists())
+            self.assertTrue(result['paused'])
+            self.assertFalse((self.root / 'state' / self.budget.STATUS_NAME).exists())
+            with self.assertRaisesRegex(DiskSpaceDenied, 'Peach 数据'):
+                self.budget.CapacityGuard(self.config).check(force=True)
+        with patch.object(self.budget, '_disks', return_value=[('data', 1, 200 * self.budget.GIB)]), \
+                self.assertRaisesRegex(DiskSpaceDenied, '磁盘空间不足'):
+            playback.check(force=True)
+
+    def test_cleaning_that_cannot_reach_the_limit_does_not_walk_the_cache_again_on_every_check(self):
+        from peach.jobs import DiskSpaceDenied
+        write(self.root / 'database/ledger.db', 4096)
+        self.policy(data_max_gib=1)
+        guard = self.budget.CapacityGuard(self.config)
+        with patch.object(self.budget, 'GIB', 1024), \
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
+            with patch.object(self.budget, '_clean_rebuildable', return_value=0) as cleaned:
+                for _ in range(3):
+                    with self.assertRaisesRegex(DiskSpaceDenied, 'Peach 数据'):
+                        guard.check(force=True)
+        cleaned.assert_called_once()
+
+    def test_cleaning_recomputes_the_gap_after_another_check_already_cleaned_it(self):
+        write(self.root / 'generated/transcodes/1-a.mp4', 2048)
+        write(self.root / 'generated/transcodes/2-b.mp4', 2048)
+        self.policy(cache_max_gib=3)
+        with patch.object(self.budget, 'GIB', 1024), \
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
+            stale = self.budget.CapacityGuard(self.config)
+            usage = self.budget.latest_usage(self.config, self.budget.load_policy(self.config))
+            # 另一个检查先清掉了缺口；这一个拿着清理前的读数进来，加锁后按最新读数应无需再清。
+            self.budget.CapacityGuard(self.config).check(force=True)
+            with patch.object(self.budget, 'latest_usage', side_effect=[usage, self.budget.latest_usage(
+                    self.config, self.budget.load_policy(self.config), reload=True)]), \
+                    patch.object(self.budget, '_clean_rebuildable', side_effect=AssertionError('已清过')):
+                self.budget._CLEAN_EXHAUSTED[0] = 0.0
+                stale.check(force=True)
+
+    def test_recently_used_cache_is_not_cleaned(self):
+        recent = write(self.root / 'generated/transcodes/1-playing.mp4', 2048)
+        with patch.object(self.budget, 'RECENT_SECONDS', 600):
+            self.assertEqual(self.budget._clean_rebuildable(self.config, 10 ** 9), 0)
+        self.assertTrue(recent.exists())
+
+    def test_playback_guard_keeps_playing_when_the_check_itself_fails(self):
+        self.policy(data_max_gib=1)
+        with patch.object(self.budget, 'data_usage', side_effect=PermissionError('denied')), \
+                self.assertRaises(PermissionError):
+            self.budget.refresh_usage(self.config)
+        # 不抛出就是放行；读不到的类别记在 errors 里。
+        result = self.budget.CapacityGuard(self.config, foreground=True).check(force=True)
+        self.assertIn('data', result['errors'])
+        (self.root / 'state' / self.budget.POLICY_NAME).write_text('{broken', encoding='utf-8')
+        self.assertIn('error', self.budget.CapacityGuard(self.config, foreground=True).check(force=True))
+
+    def test_playback_guard_still_checks_disks_when_the_external_cache_folder_is_gone(self):
+        from peach.jobs import DiskSpaceDenied
+        external = self.root.parent / (self.root.name + '-gone')
+        external.mkdir()
+        self.addCleanup(lambda: external.rmdir() if external.exists() else None)
+        self.policy(external_cache_path=str(external))
+        external.rmdir()
+        low = lambda path: SimpleNamespace(free=1, total=200 * self.budget.GIB)
+        with patch.object(self.budget, '_disks', side_effect=lambda config, policy, **kw: self.real_disks(config, policy, **kw)), \
+                patch.object(self.budget.shutil, 'disk_usage', side_effect=low), \
+                self.assertRaisesRegex(DiskSpaceDenied, '磁盘空间不足'):
+            self.budget.CapacityGuard(self.config, foreground=True).check(force=True)
 
     def test_disabling_cleanup_preserves_signed_cache_when_limit_is_reached(self):
         from peach import artifact_rules
@@ -831,9 +1141,10 @@ class CapacityProtectionTests(unittest.TestCase):
         artifact_rules.remember(thumbnail, source=source)
         self.policy(cache_max_gib=1, auto_clean=False)
         with patch.object(self.budget, 'GIB', 1024), \
-                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size), \
-                self.assertRaises(DiskSpaceDenied):
-            self.budget.CapacityGuard(self.config).check(force=True)
+                patch.object(self.budget, 'allocated_bytes', side_effect=lambda path, info: info.st_size):
+            self.budget.refresh_usage(self.config)
+            with self.assertRaises(DiskSpaceDenied):
+                self.budget.CapacityGuard(self.config).check(force=True)
         self.assertTrue(thumbnail.is_file())
 
     def test_automatic_reserve_handles_small_disks_and_large_storage_volumes(self):
@@ -882,41 +1193,51 @@ class CapacityProtectionTests(unittest.TestCase):
     def test_external_directory_without_a_limit_does_not_trigger_foreground_scan(self):
         policy = self.budget.StoragePolicy(external_cache_path=str(self.root))
         with patch.object(self.budget, '_files', side_effect=AssertionError('外部缓存未设置上限')):
-            self.assertIsNone(self.budget._measure(self.config, policy)['external_cache_bytes'])
+            self.assertIsNone(self.budget._measure_part(self.config, policy, 'cache')['external_cache_bytes'])
 
     def test_only_enabled_limits_select_the_corresponding_roots(self):
+        self.assertEqual(self.budget._parts(self.budget.StoragePolicy(data_max_gib=100)), ('data',))
+        self.assertEqual(self.budget._parts(self.budget.StoragePolicy(external_cache_max_gib=1)), ('cache',))
+        self.assertEqual(self.budget._parts(self.budget.StoragePolicy()), ())
         with patch.object(self.budget, 'data_roots', return_value=[]) as data_roots, \
                 patch.object(self.budget, 'cache_roots', side_effect=AssertionError('缓存上限未设置')):
-            result = self.budget._measure(self.config, self.budget.StoragePolicy(data_max_gib=100))
+            result = self.budget._measure_part(self.config, self.budget.StoragePolicy(data_max_gib=100), 'data')
         data_roots.assert_called_once_with(self.config)
-        self.assertEqual(result['data_bytes'], 0)
-        self.assertIsNone(result['cache_bytes'])
+        self.assertEqual(result, {'data_bytes': 0})
         with patch.object(self.budget, 'cache_roots', return_value=[]) as cache_roots, \
                 patch.object(self.budget, 'data_roots', side_effect=AssertionError('数据上限未设置')):
-            result = self.budget._measure(self.config, self.budget.StoragePolicy(cache_max_gib=100))
+            result = self.budget._measure_part(self.config, self.budget.StoragePolicy(cache_max_gib=100), 'cache')
         cache_roots.assert_called_once_with(self.config)
         self.assertEqual(result['cache_bytes'], 0)
-        self.assertIsNone(result['data_bytes'])
 
-    def test_measurement_ttl_starts_when_a_slow_scan_finishes(self):
-        file = write(self.root / 'sample', 7)
-        clock = [0.0]
-        def scan(_root):
-            clock[0] += 100
-            yield file, file.stat()
-        with patch.object(self.budget.time, 'monotonic', side_effect=lambda: clock[0]), \
-                patch.object(self.budget, '_files', side_effect=scan) as files, \
-                patch.object(self.budget, 'allocated_bytes', return_value=7):
-            policy = self.budget.StoragePolicy(data_max_gib=100)
-            self.assertEqual(self.budget._measure(self.config, policy)['data_bytes'], 7)
-            clock[0] = 110
-            self.assertEqual(self.budget._measure(self.config, policy)['data_bytes'], 7)
-        self.assertEqual(files.call_count, 1)
+    def test_a_file_changing_during_the_count_is_skipped_instead_of_failing_the_whole_count(self):
+        kept, gone = write(self.root / 'kept', 5), write(self.root / 'gone', 7)
+        def allocation(path, info):
+            if path == gone:
+                raise FileNotFoundError(path)
+            return info.st_size
+        with patch.object(self.budget, 'allocated_bytes', side_effect=allocation):
+            self.assertEqual(self.budget._allocated([self.root], lambda: None),
+                             kept.stat().st_size + sum(path.stat().st_size for path in (self.root / 'state').rglob('*')
+                                                       if path.is_file()))
+
+    def test_a_failed_count_is_retried_after_a_short_delay_not_a_whole_interval(self):
+        policy = self.policy(data_max_gib=1)
+        clock = [1_800_000_000.0]
+        with patch.object(self.budget.time, 'time', side_effect=lambda: clock[0]), \
+                patch.object(self.budget, 'data_usage', side_effect=PermissionError('busy')):
+            with self.assertRaises(PermissionError):
+                self.budget.refresh_usage(self.config)
+            self.assertIn('data', self.budget.latest_usage(self.config, policy)['errors'])
+            calls = self.background.call_count
+            clock[0] += self.budget.RETRY_SECONDS
+            self.budget.latest_usage(self.config, policy)
+        self.assertEqual(self.background.call_count, calls + 1)
 
     def test_cache_scan_ttl_starts_at_completion_and_respects_managed_selection(self):
         file = write(self.root / 'sample', 9)
         clock = [0.0]
-        def scan(_root):
+        def scan(_root, *_args):
             clock[0] += 100
             yield file, file.stat()
         with patch.object(self.budget.time, 'monotonic', side_effect=lambda: clock[0]), \
@@ -935,7 +1256,7 @@ class CapacityProtectionTests(unittest.TestCase):
         clock = [0.0]
         high = [('system', 100 * self.budget.GIB, 200 * self.budget.GIB)]
         low = [('system', 1, 200 * self.budget.GIB)]
-        def scan(_root):
+        def scan(_root, *_args):
             yield first, first.stat()
             clock[0] = 3
             yield second, second.stat()
@@ -943,14 +1264,12 @@ class CapacityProtectionTests(unittest.TestCase):
         with patch.object(self.budget.time, 'monotonic', side_effect=lambda: clock[0]), \
                 patch.object(self.budget, '_files', side_effect=scan), \
                 patch.object(self.budget, 'allocated_bytes', return_value=1) as allocated, \
-                patch.object(self.budget, '_disks', side_effect=[high, high, low]), \
-                patch.object(self.budget, '_clean_thumbnails') as cleanup, \
+                patch.object(self.budget, '_disks', side_effect=[high, low]), \
                 self.assertRaisesRegex(DiskSpaceDenied, '扫描期间磁盘余量触线'):
-            self.budget.CapacityGuard(self.config).check(force=True)
+            self.budget.refresh_usage(self.config)
         self.assertEqual(allocated.call_count, 1)
-        cleanup.assert_not_called()
 
-    def test_low_space_at_start_cleans_before_a_required_data_scan(self):
+    def test_low_space_at_start_cleans_without_walking_data_in_the_request(self):
         self.policy(data_max_gib=100, minimum_free_gib=1)
         cleared = [False]
         high = [('system', 100 * self.budget.GIB, 200 * self.budget.GIB)]
@@ -960,15 +1279,12 @@ class CapacityProtectionTests(unittest.TestCase):
             cleared[0] = True
             events.append('clean')
             return 16
-        def measure(_config, *, check):
-            events.append('scan')
-            return 0
-        with patch.object(self.budget, '_disks', side_effect=lambda *_args: high if cleared[0] else low), \
+        with patch.object(self.budget, '_disks', side_effect=lambda *_args, **_kw: high if cleared[0] else low), \
                 patch.object(self.budget.shutil, 'disk_usage', return_value=SimpleNamespace(free=1, total=200 * self.budget.GIB)), \
-                patch.object(self.budget, '_clean_thumbnails', side_effect=cleanup), \
-                patch.object(self.budget, 'data_usage', side_effect=measure):
+                patch.object(self.budget, '_clean_rebuildable', side_effect=cleanup), \
+                patch.object(self.budget, 'data_usage', side_effect=AssertionError('请求不能展开数据目录')):
             result = self.budget.CapacityGuard(self.config).check(force=True)
-        self.assertEqual(events, ['clean', 'scan'])
+        self.assertEqual(events, ['clean'])
         self.assertFalse(result['paused'])
         self.assertEqual(result['freed_bytes'], 16)
 

@@ -3,7 +3,7 @@
  * 外框取 BoardUI 设置弹层的 `SettingsSectionLabel` + `SettingsCard`，开关行直接用 `SettingsRow`。
  * 注册表里没有折叠，它用 BoardUI token 组合，差异登记在 `boardui/ORIGIN.md`。
  * 提示与进度条另有页面共用的一份，在 `../components/`。 */
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { ComponentType, FormEvent, MouseEvent, ReactNode } from 'react';
 import { RiArrowRightLine, RiArrowRightSLine, RiExternalLinkLine } from '@remixicon/react';
 import { setCollapseOpen } from '@peach/legacy/ui';
@@ -11,6 +11,7 @@ import { setCollapseOpen } from '@peach/legacy/ui';
 import { SettingsCard, SettingsSectionLabel } from '@/components/application/settings/settings-rows';
 import { LinkButton } from '@/components/base/buttons/link-button';
 import { cx } from '@/utils/cx';
+import { t } from '../../i18n';
 
 interface SectionProps {
   title: string;
@@ -81,6 +82,13 @@ export function Footer({ status, children }: { status?: ReactNode; children?: Re
   );
 }
 
+/** 句中嵌组件（如滚动的数字）的译文：`nodes` 里的占位换成对应节点，其余占位照常代入，语序跟着译文走。 */
+export function translateWithNodes(key: string, options: Record<string, unknown>, nodes: Record<string, ReactNode>): ReactNode[] {
+  const marks = Object.fromEntries(Object.keys(nodes).map((name) => [name, `\u0001${name}\u0001`]));
+  return String(t(key, { ...options, ...marks })).split('\u0001')
+    .map((part, index) => index % 2 ? <Fragment key={index}>{nodes[part]}</Fragment> : part);
+}
+
 export function Help({ role, children }: { role?: 'status'; children: ReactNode }) {
   return <p role={role} className="text-body-2-regular text-text-secondary">{children}</p>;
 }
@@ -128,7 +136,7 @@ export function ExternalLink({ href, children, leadingIcon }: {
 export function TaskCenterLink() {
   return (
     <LinkButton href="/tasks" size="small" trailingIcon={RiArrowRightLine} className="self-start">
-      在任务中心查看进度
+      {t('settings:taskCenterLink.viewProgress')}
     </LinkButton>
   );
 }
@@ -152,8 +160,8 @@ export function Fact({ term, children }: { term: ReactNode; children: ReactNode 
 /** 展开正文。原生 `details` 给键盘与无障碍语义；开合交给共用 Collapse 的 `setCollapseOpen`，
  *  它给正文外层挂上 `ui-kit/collapse.css` 的 `.ui-fcollapse` 让高度过渡。内边距放在里层，高度才能收到 0。 */
 export function Disclosure(
-  { summary, defaultOpen = false, isOpen, children, trailing = false, row = false, onOpenChange, contentClassName }:
-  { summary: ReactNode; defaultOpen?: boolean; isOpen?: boolean; children: ReactNode; trailing?: boolean; row?: boolean; onOpenChange?(open: boolean): void; contentClassName?: string },
+  { summary, defaultOpen = false, isOpen, children, trailing = false, row = false, onOpenChange, contentClassName, findable = false }:
+  { summary: ReactNode; defaultOpen?: boolean; isOpen?: boolean; children: ReactNode; trailing?: boolean; row?: boolean; onOpenChange?(open: boolean): void; contentClassName?: string; findable?: boolean },
 ) {
   const id = useId();
   const details = useRef<HTMLDetailsElement>(null);
@@ -182,14 +190,23 @@ export function Disclosure(
     }
   };
   return (
-    <details ref={attach}>
+    <details ref={attach} onToggle={findable ? event => {
+      const content = body.current;
+      if (!content || event.target !== event.currentTarget) return;
+      // 完全关闭后原生 details 隐藏内容并跳过 Tab，浏览器仍可查找并重新展开。
+      if (!event.currentTarget.open) { content.inert = false; return; }
+      if (open || content.inert) return;
+      content.classList.add('ui-fcollapse-settled');
+      setOpen(true);
+      onOpenChange?.(true);
+    } : undefined}>
       <summary aria-expanded={open} aria-controls={id} onClick={toggle}
         className={cx('flex w-full cursor-pointer list-none items-center gap-1 rounded-sm text-body-2-medium text-text-secondary outline-none select-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring', row && 'px-5 py-2.5')}>
         {!trailing ? <RiArrowRightSLine aria-hidden className={open ? 'size-(--icon-inline) shrink-0 rotate-90 transition-transform' : 'size-(--icon-inline) shrink-0 transition-transform'} /> : null}
         {summary}
         {trailing ? <RiArrowRightSLine aria-hidden className={open ? 'ml-auto size-(--icon-inline) shrink-0 -rotate-90 transition-transform' : 'ml-auto size-(--icon-inline) shrink-0 rotate-90 transition-transform'} /> : null}
       </summary>
-      <div ref={body} id={id} inert={!open}>
+      <div ref={body} id={id} inert={!findable && !open}>
         <div className={cx('flex flex-col gap-2', row ? 'px-5 pt-0.5' : 'pt-3', contentClassName)}>{children}</div>
       </div>
     </details>

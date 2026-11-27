@@ -28,6 +28,7 @@ import { CLEANUP_TOOLS, type CleanupToolPath } from '../../cleanup-tools';
 import { prefetchEntityPage, type EntityPageProps } from '../entity-page/entity-page';
 import { EntityPage } from '../entity-page/entity-page-view';
 import { prefetchDuplicates } from '../duplicates/duplicates';
+import { prefetchRepairs } from '../settings/repair-center-data';
 import { prefetchDiagnostics } from '../diagnostics/diagnostics';
 import { prefetchFeedNew } from '../feed-new/feed-new';
 import { FeedNewPage } from '../feed-new/feed-new-page';
@@ -66,6 +67,7 @@ import type {
   IndexOpenPropsTable, IndexRoutePath, ManagedOpenProps, ManagedPath, ResidentName, ResidentOpenProps, ShellActions,
   SurfaceName, SurfaceOpenProps,
 } from './shell-actions';
+import { t } from '../../i18n';
 
 interface ManagedRoute<P> {
   prefetch(open: P, signal: AbortSignal): Promise<void>;
@@ -94,6 +96,7 @@ async function withPage(chunk: RouteChunk<unknown>, data: Promise<void>): Promis
 }
 
 const javPage = routeChunk(() => import('../jav/jav-page'));
+const aiSearchPage = routeChunk(() => import('../search/library-assistant'));
 const statsPage = routeChunk(() => import('../stats/stats-page'));
 const tastePage = routeChunk(() => import('../taste/taste-page'));
 const reviewPage = routeChunk(() => import('../review/review-page'));
@@ -130,7 +133,7 @@ const configurationRoute = (path: ConfigurationPath): ManagedRoute<ManagedOpenPr
   page: (open, actions) => {
     const { ConfigurationPage, DiagnosticsPage } = configurationPage.get();
     return <ConfigurationPage receipt={message => actions.receipt(message)}
-      reopenTutorial={actions.reopenTutorial} section={path === '/settings/diagnostics' ? '系统诊断' : open.section ?? ''}
+      reopenTutorial={actions.reopenTutorial} section={path === '/settings/diagnostics' ? 'diagnostics' : open.section ?? ''}
       diagnostics={<DiagnosticsPage openItem={actions.openItem} receipt={message => actions.receipt(message)} />} />;
   },
 });
@@ -143,8 +146,8 @@ const cleanupRoutes = CLEANUP_TOOLS.reduce((routes, tool) => {
     page: (_open: Record<string, never>, actions: ShellActions) => {
       const { DataCleanupToolPage } = dataCleanupPage.get();
       return <DataCleanupToolPage tool={tool.key} failure={actions.failure}
-        toast={(message, { warning = false } = {}) => (
-          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message))} />;
+        toast={(message, { warning = false, undo } = {}) => (
+          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message, undo ? { undo } : {}))} />;
     },
   };
   return routes;
@@ -152,12 +155,20 @@ const cleanupRoutes = CLEANUP_TOOLS.reduce((routes, tool) => {
 
 export const MANAGED_ROUTES: ManagedRouteTable = {
   ...cleanupRoutes,
+  '/ai': {
+    element: <ManagedMatch path="/ai" />,
+    prefetch: async () => { await aiSearchPage.preload(); },
+    page: () => {
+      const { LibraryAssistant } = aiSearchPage.get();
+      return <LibraryAssistant />;
+    },
+  },
   '/jav': {
     element: <ManagedMatch path="/jav" />,
     prefetch: (open, signal) => withPage(javPage, prefetchJav(open.tab, signal)),
     page: (open, actions) => {
       const { JavPage } = javPage.get();
-      return <JavPage {...open} navigate={actions.navigate} receipt={message => actions.receipt(message)} />;
+      return <JavPage {...open} navigate={actions.navigate} receipt={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
     },
   },
   '/stats': {
@@ -187,7 +198,7 @@ export const MANAGED_ROUTES: ManagedRouteTable = {
     page: (open, actions) => {
       const { ReviewPage } = reviewPage.get();
       return <ReviewPage {...open} route={actions.routeReview} openItem={actions.openItem} openEntity={actions.openEntity}
-        revealSource={actions.revealSource} toast={(message) => actions.receipt(message)} />;
+        revealSource={actions.revealSource} toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
     },
   },
   /* 首页只展开日常扫描；维护工具各自预取自己的二级页数据。 */
@@ -197,8 +208,8 @@ export const MANAGED_ROUTES: ManagedRouteTable = {
     page: (_open, actions, go) => {
       const { DataCleanupPage } = dataCleanupPage.get();
       return <DataCleanupPage navigate={go} failure={actions.failure} open={(section) => openCleanupSection(section, actions, go)}
-        toast={(message, { warning = false } = {}) => (
-          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message))} />;
+        toast={(message, { warning = false, undo } = {}) => (
+          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message, undo ? { undo } : {}))} />;
     },
   },
   '/duplicates': {
@@ -229,14 +240,15 @@ export const MANAGED_ROUTES: ManagedRouteTable = {
   },
   '/settings/library': configurationRoute('/settings/library'),
   '/settings/subscriptions': configurationRoute('/settings/subscriptions'),
+  '/settings/ai': configurationRoute('/settings/ai'),
   '/settings/downloads': configurationRoute('/settings/downloads'),
   '/settings/network': configurationRoute('/settings/network'),
   '/settings/maintenance': configurationRoute('/settings/maintenance'),
   '/settings/diagnostics': configurationRoute('/settings/diagnostics'),
-  /* 「应用与维护」之下的子页，不在配置页签里：页头画面包屑回到「应用与维护」，数据由页面自己取。 */
+  /* 「应用与维护」之下的子页，不在配置页签里：页头画面包屑回到「应用与维护」；首屏数据随路由预取，等待时画路由骨架。 */
   '/settings/maintenance/repairs': {
     element: <ManagedMatch path="/settings/maintenance/repairs" />,
-    prefetch: () => withPage(repairCenterPage, Promise.resolve()),
+    prefetch: (_open, signal) => withPage(repairCenterPage, prefetchRepairs(signal)),
     page: () => {
       const { RepairCenterPage } = repairCenterPage.get();
       return <RepairCenterPage />;
@@ -258,7 +270,7 @@ export const MANAGED_ROUTES: ManagedRouteTable = {
     page: (open, actions) => {
       const { FollowManagePage } = followManagePage.get();
       return <FollowManagePage {...open} route={actions.routeFollowManage} savePreference={actions.saveFollowPreference}
-        toast={(message) => actions.receipt(message)} openFollow={actions.openFollow} />;
+        toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} openFollow={actions.openFollow} />;
     },
   },
 };
@@ -448,7 +460,7 @@ function routeOf(path: RoutedPath): ManagedRoute<object> {
 
 /** 首屏取数（`openManagedRoute` 经 `connectManagedRoutes` 调它）。 */
 export function prefetchManagedRoute(path: string, open: object, signal: AbortSignal): Promise<void> {
-  if (!isRoutedPath(path)) return Promise.reject(new Error(`路由树里没有这一页：${path}`));
+  if (!isRoutedPath(path)) return Promise.reject(new Error(t('shell:router.unknownRoute', { path })));
   return routeOf(path).prefetch(open, signal);
 }
 

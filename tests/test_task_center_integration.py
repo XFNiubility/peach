@@ -14,7 +14,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from peach import web_contract, web_tasks
+from peach import interface_text, web_contract, web_tasks
 from peach.jobs import BackgroundJob, TaskRunConflict
 from peach.routes_api import api_get, api_post, task_run_detail, task_run_control
 from peach.repository import LedgerDatabase
@@ -121,15 +121,25 @@ class BackgroundJobTaskRunTests(unittest.TestCase):
                 {'source': 17, 'label': '示例作者', 'provider_label': '示例站点',
                  'ok': False, 'error': 'HTTP 403', 'url': 'private'},
                 {'source': 18, 'label': '另一来源', 'ok': True, 'backfill_error': '连接超时'},
+                {'source': 19, 'label': '订阅源', 'ok': False, 'error': '冷却中；还有 2 个顺延',
+                 'error_code': 'labels.webFeeds.cooling', 'error_params': {},
+                 'deferred_note_code': 'labels.webFeeds.deferredRest', 'deferred_note_params': {'count': 2}},
             ],
         })
         job.thread.join(5)
         summary = self.store.query(task_key='follow-check')[0].result_summary
-        self.assertEqual(summary['source_failed'], 1)
+        self.assertEqual(summary['source_failed'], 2)
         self.assertEqual(summary['source_warning'], 1)
+        check, backfill = 'labels.taskResults.kind.check', 'labels.taskResults.kind.backfill'
         self.assertEqual(summary['issues'], [
-            {'source': 17, 'label': '示例作者', 'provider': '示例站点', 'kind': '检查失败', 'error': 'HTTP 403'},
-            {'source': 18, 'label': '另一来源', 'provider': '', 'kind': '补查失败', 'error': '连接超时'},
+            {'source': 17, 'label': '示例作者', 'provider': '示例站点', 'kind': '检查失败', 'kind_code': check,
+             'error': 'HTTP 403'},
+            {'source': 18, 'label': '另一来源', 'provider': '', 'kind': '补查失败', 'kind_code': backfill,
+             'error': '连接超时'},
+            {'source': 19, 'label': '订阅源', 'provider': '', 'kind': '检查失败', 'kind_code': check,
+             'error': '冷却中；还有 2 个顺延',
+             'error_parts': [{'code': 'labels.webFeeds.cooling', 'params': {}}, {'code': 'outcome.semicolon'},
+                             {'code': 'labels.webFeeds.deferredRest', 'params': {'count': 2}}]},
         ])
         self.assertNotIn('private', json.dumps(summary))
 
@@ -163,13 +173,13 @@ class BackgroundJobTaskRunTests(unittest.TestCase):
         job = self.job()
 
         def work(_job_id):
-            raise RuntimeError("上游挡回来了")
+            raise RuntimeError("upstream refused the request")
 
         job.start(work)
         job.thread.join(5)
         run = self.store.query()[0]
         self.assertEqual(run.status, "failed")
-        self.assertIn("上游挡回来了", run.error)
+        self.assertIn("upstream refused the request", run.error)
 
     def test_manual_restart_over_a_foreign_run_is_a_conflict(self):
         """表里那一轮不是这个进程开的，本类自己的锁看不见它，只有互斥键看得见。"""
@@ -350,18 +360,95 @@ class TasksEndpointTests(unittest.TestCase):
         self.assertNotEqual(web_tasks.q_tasks(self.contract, {})['result_versions']['review'], committed['review'])
 
     def test_the_page_wide_poll_carries_versions_and_notices_without_the_task_list(self):
-        """每个页面常驻的那份轮询只带结果版本、入库通知和忙不忙，和任务中心那份版本一致。"""
+        """全站轮询另外带扫描任务结果版本，账本结果版本和任务中心一致。"""
         from pathlib import Path
         self.contract.candidate_root = Path(self.tmp.name) / 'candidates'
         self.contract.candidate_root.mkdir()
         idle = web_tasks.q_result_updates(self.contract, {})
-        self.assertEqual(set(idle), {'ok', 'result_versions', 'ingest_notices', 'busy'})
+        self.assertEqual(set(idle), {'ok', 'result_versions', 'ingest_notices', 'busy', 'running_tasks'})
         self.assertFalse(idle['busy'])
-        self.assertEqual(idle['result_versions'], web_tasks.q_tasks(self.contract, {})['result_versions'])
+        self.assertEqual(idle['running_tasks'], [])
+        self.assertEqual(idle['result_versions'],
+                         {**web_tasks.q_tasks(self.contract, {})['result_versions'], 'library_processing': '0'})
         run = self.store.start('library-processing', trigger='manual')
-        self.assertTrue(web_tasks.q_result_updates(self.contract, {})['busy'])
+        busy = web_tasks.q_result_updates(self.contract, {})
+        self.assertTrue(busy['busy'])
+        self.assertEqual(busy['running_tasks'],
+                         [{'task_key': 'library-processing', 'run_id': run.id, 'status': 'running'}])
         self.store.finish(run.id, 'succeeded')
-        self.assertFalse(web_tasks.q_result_updates(self.contract, {})['busy'])
+        settled = web_tasks.q_result_updates(self.contract, {})
+        self.assertFalse(settled['busy'])
+        self.assertEqual(settled['running_tasks'], [])
+        self.assertEqual(settled['result_versions']['library_processing'], str(run.id))
+
+    def test_a_library_run_that_settles_between_polls_changes_the_result_version(self):
+        before = web_tasks.q_result_updates(self.contract, {})
+        run = self.store.start('library-processing', trigger='cli')
+        self.store.finish(run.id, 'succeeded')
+        after = web_tasks.q_result_updates(self.contract, {})
+        self.assertEqual((before['running_tasks'], after['running_tasks']), ([], []))
+        self.assertNotEqual(before['result_versions']['library_processing'],
+                            after['result_versions']['library_processing'])
+        self.assertEqual(after['result_versions']['library_processing'], str(run.id))
+
+    def test_running_tasks_list_each_kind_once_and_prefer_the_running_round(self):
+        """在排在跑的任务按种类各报一项：在跑的那轮压过排队的，多条后继也只占一项。"""
+        parent = self.store.start('library-processing', trigger='manual')
+        self.store.enqueue_followups(parent.id, [(f'leaf:{index}', 'leaf', '还在排的后继') for index in range(3)])
+        check = self.store.start('follow-check', trigger='scheduled')
+        listed = web_tasks.q_result_updates(self.contract, {})['running_tasks']
+        self.assertEqual([entry['task_key'] for entry in listed], ['follow-check', 'leaf', 'library-processing'])
+        by_key = {entry['task_key']: entry for entry in listed}
+        self.assertEqual(by_key['follow-check'], {'task_key': 'follow-check', 'run_id': check.id, 'status': 'running'})
+        self.assertEqual(by_key['leaf']['status'], 'pending')
+        self.store.finish(check.id, 'succeeded')
+        self.assertNotIn('follow-check', [entry['task_key'] for entry in
+                                          web_tasks.q_result_updates(self.contract, {})['running_tasks']])
+
+    def _insert_asset(self, name, *, background):
+        from peach.repository import in_background
+
+        def write():
+            with self.contract.write_transaction() as connection:
+                connection.execute("INSERT INTO asset(path,name,location,medium) VALUES(?,?,'local','video')",
+                                   (f'A:/{name}', name))
+        worker = threading.Thread(target=in_background(write) if background else write)
+        worker.start()
+        worker.join(5)
+
+    def test_background_writes_change_the_page_wide_versions_at_most_every_interval(self):
+        """批处理每几秒提交一次；页面两秒轮询一次，版本一变就整组重取，有任务在跑时要按住。"""
+        now = [1000.0]
+        run = self.store.start('library-processing', trigger='manual')
+        with unittest.mock.patch('peach.web_tasks.time.monotonic', lambda: now[0]):
+            first = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self._insert_asset('one.mp4', background=True)
+            now[0] += 2
+            self.assertEqual(web_tasks.q_result_updates(self.contract, {})['result_versions'], first)
+            now[0] += web_tasks.RESULT_UPDATE_INTERVAL
+            held = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self.assertNotEqual(held['catalog'], first['catalog'])
+            # 用户自己点的写入立即放出。
+            self._insert_asset('two.mp4', background=False)
+            now[0] += 2
+            mine = web_tasks.q_result_updates(self.contract, {})['result_versions']
+            self.assertNotEqual(mine['catalog'], held['catalog'])
+            # 空闲时不节流。
+            self.store.finish(run.id, 'succeeded')
+            self._insert_asset('three.mp4', background=True)
+            now[0] += 2
+            self.assertNotEqual(web_tasks.q_result_updates(self.contract, {})['result_versions']['catalog'],
+                                mine['catalog'])
+
+    def test_a_refresh_landing_only_moves_the_keys_whose_tables_it_read(self):
+        """写回一份只读关注表的结果，不让馆藏那一组页面也跟着重取。"""
+        before = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        with self.contract.cache_lock:
+            self.contract.cache_landed['follow_item'] = 1
+        after = web_tasks.q_result_updates(self.contract, {})['result_versions']
+        self.assertNotEqual(after['follow'], before['follow'])
+        self.assertEqual(after['catalog'], before['catalog'])
+        self.assertEqual(after['discoveries'], before['discoveries'])
 
     def test_finished_runs_are_listed_without_a_query_per_row(self):
         """最近完成那一页两百来条大多早已结束：控制状态与资源占用只问还有活动的那几条，连接数不随页长增长。"""
@@ -462,6 +549,26 @@ class TasksEndpointTests(unittest.TestCase):
             seen += [row["id"] for row in page["finished"]]
         self.assertEqual(seen, [slow.id, late, *reversed(early)])
 
+    def test_search_narrows_recent_runs_by_name_error_summary_and_followups(self):
+        plain = self._settled("2026-09-11T10:00:00.000Z")
+        failed = self.store.start("follow-check", trigger="manual")
+        self.store.finish(failed.id, "failed", error="连接超时 100%_x")
+        named = self.store.start("link-check", trigger="manual")
+        self.store.finish(named.id, "succeeded", summary={"name": "IPX-219.mp4"})
+
+        def found(q):
+            page = web_tasks.q_tasks(self.contract, {"q": q})
+            self.assertEqual(page["finished_total"], len(page["finished"]))
+            return {row["id"] for row in page["finished"]}
+        self.assertEqual(found(""), {plain, failed.id, named.id})
+        self.assertEqual(found("追更"), {failed.id})
+        self.assertEqual(found("FOLLOW-check"), {failed.id})
+        self.assertEqual(found("ipx-219"), {named.id})
+        # `%`、`_` 是普通字符：不当通配符用。
+        self.assertEqual(found("100%_x"), {failed.id})
+        self.assertEqual(found("1__%"), set())
+        self.assertEqual(found("没有这个词"), set())
+
     def test_recent_page_numbers_support_totals_and_clamp_to_the_last_page(self):
         ids = [self._settled(f"2026-09-11T10:0{minute}:00.000Z") for minute in range(5)]
         page = web_tasks.q_tasks(self.contract, {"limit": "2", "page": "2"})
@@ -497,6 +604,19 @@ class TasksEndpointTests(unittest.TestCase):
         payload = web_tasks.q_tasks(self.contract, {})
         self.assertEqual([row["id"] for row in payload["running"]], [parent.id])
         self.assertEqual([row["id"] for row in payload["finished"]], queued)
+
+    def test_a_running_parent_sends_only_its_latest_settled_followups_with_the_full_count(self):
+        """任务中心两秒取一次；一轮派出上千条后继时只下发最近那几条，总数看计数。"""
+        parent = self.store.start("follow-check", trigger="manual")
+        queued = self.store.enqueue_followups(
+            parent.id, [(f"entity-avatar:performer:{n}", "entity-avatar", f"补头像 {n}")
+                        for n in range(5)])["queued"]
+        for run_id in queued:
+            self.store.finish(run_id, "succeeded")
+        with unittest.mock.patch("peach.task_runs.SETTLED_FOLLOWUP_LIMIT", 2):
+            payload = web_tasks.q_tasks(self.contract, {})
+        self.assertEqual([row["id"] for row in payload["finished"]], queued[-2:])
+        self.assertEqual(payload["followup_counts"][str(parent.id)], {"succeeded": 5})
 
     def test_a_dispatch_with_dozens_of_followups_stays_one_working_parent_with_counts(self):
         """自动修复每批派几十条；接口只下发最近几条排队的，但在跑的、父任务与总数都不能丢。"""
@@ -621,8 +741,13 @@ class ConflictStatusTests(unittest.TestCase):
     def test_the_detail_route_answers_by_id_and_404s_for_the_rest(self):
         run = self.contract.task_runs.start("batch", trigger="manual")
         self.assertEqual(task_run_detail(self.request, run.id, {})["run"]["id"], run.id)
-        self.assertEqual(
-            task_run_detail(self.request, run.id + 1000, {}).status_code, 404)
+        missing = task_run_detail(self.request, run.id + 1000, {})
+        self.assertEqual(missing.status_code, 404)
+        body = json.loads(missing.body)
+        self.assertEqual((body["error"], body["message_code"], body["message_params"]),
+                         (f"没有第 {run.id + 1000} 轮任务", "errors.webTasks.runMissing", {"run_id": run.id + 1000}))
+        self.assertEqual(interface_text.text(f"server:{body['message_code']}", body["message_params"], language="en"),
+                         f"Task run {run.id + 1000} does not exist")
 
     def test_control_endpoint_exposes_pending_pause_and_resumes_the_same_row(self):
         parent = self.contract.task_runs.start('parent', trigger='manual')

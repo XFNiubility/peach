@@ -17,17 +17,19 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
 from browserexport.common import BrowserexportError
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
-from . import push_discovery, web_contract, web_tasks
+from . import web_ai_custom_tasks, web_ai_library, ai_openai_oauth, ai_prompts, web_ai_search, ai_usage, interface_text, push_discovery, web_contract, web_tasks
 from .field_owners import RevisionConflict
 from .folder_rules import FolderRuleConflict
 from .interaction import reveal_path
@@ -35,10 +37,13 @@ from .jobs import TaskRunConflict
 from .update_tasks import UpdateBusy
 from .platform import is_unmapped, translate_ledger_path
 from .providers import ProviderUnavailable
-from .routes_auth import require_auth
+from .routes_auth import authenticated_client, require_auth
+from .system_language import interface_language
+from .web_local_access import local_client, loopback_client, private_ai_client
 from .task_runs import task_label
 from .task_control import Cancelled as TaskCancelled
 from .taste_history import analyze_history, import_history_exports, write_manifest
+from .user_messages import UserFacingError, UserValueError, error_fields, message_fields, response_status
 
 router = APIRouter()
 
@@ -48,6 +53,254 @@ LOGGER = logging.getLogger(__name__)
 @router.get("/api/providers")
 def provider_health(request: Request, args: dict[str, str] = Depends(require_auth)):
     return request.app.state.providers.health()
+
+
+def _ai_access(request: Request):
+    site = request.headers.get("sec-fetch-site", "").lower()
+    if site and site != "same-origin":
+        raise HTTPException(403, message_fields("api.auth.submitFromSettings"))
+    if not private_ai_client(request):
+        raise HTTPException(403, message_fields("api.aiLibrary.privateAccess"))
+    if not (site == "same-origin" and loopback_client(request)) and not authenticated_client(request):
+        raise HTTPException(401, "unauthorized")
+
+
+def _ai_admin(request: Request):
+    _ai_access(request)
+    if not local_client(request):
+        raise HTTPException(403, message_fields("api.configuration.openOnHost"))
+
+
+def _ai_payload(body):
+    # Validation errors for key-carrying routes must never echo arbitrary request bodies.
+    if not isinstance(body, dict):
+        raise HTTPException(400, message_fields("api.aiLibrary.invalid"))
+    return body
+
+
+def _ai_key_payload(request: Request, body):
+    payload = _ai_payload(body)
+    if payload.get("api_key") and request.url.scheme != "https" and not loopback_client(request):
+        raise HTTPException(403, message_fields("api.aiLibrary.credentialTransport"))
+    return payload
+
+
+def _ai_language(request: Request, preferred=None) -> str:
+    return (interface_language(preferred) or interface_language(request.query_params.get("lang"))
+            or interface_text.request_language(request.headers.get("accept-language")))
+
+
+@router.get("/api/ai-library/connections")
+def ai_connections(request: Request, response: Response, _args=Depends(require_auth)):
+    _ai_access(request)
+    response.headers["Cache-Control"] = "no-store"
+    result = web_ai_library.connections(request.app.state)
+    if loopback_client(request):
+        oauth = ai_openai_oauth.status(request.app.state)
+        providers = result["providers"]
+        first_custom = next((index for index, provider in enumerate(providers) if provider.get("custom")), len(providers))
+        providers.insert(first_custom, {"id": "openai-oauth", "label": "ChatGPT", **oauth,
+                                       **web_ai_library.connection_choices("openai-oauth", oauth["model"])})
+    return result
+
+
+@router.post("/api/ai-library/connections")
+def ai_configure(request: Request, response: Response, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    return web_ai_library.configure(request.app.state, _ai_key_payload(request, body))
+
+
+@router.get("/api/ai-library/prompts")
+def ai_prompt_settings(request: Request, response: Response, _args=Depends(require_auth)):
+    _ai_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    return ai_prompts.settings(request.app.state, _ai_language(request))
+
+
+@router.post("/api/ai-library/prompts")
+def ai_configure_prompt(request: Request, response: Response, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    return ai_prompts.configure(request.app.state, _ai_payload(body), _ai_language(request))
+
+
+@router.get("/api/ai-library/custom-tasks")
+def ai_fixed_tasks(request: Request, response: Response, edit: bool = False, _args=Depends(require_auth)):
+    if edit:
+        _ai_admin(request)
+    else:
+        _ai_access(request)
+    response.headers["Cache-Control"] = "no-store"
+    return web_ai_custom_tasks.list_tasks(request.app.state, edit=edit, allow_oauth=loopback_client(request))
+
+
+@router.post("/api/ai-library/custom-tasks")
+def ai_configure_fixed_task(request: Request, response: Response, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    return web_ai_custom_tasks.configure(request.app.state, _ai_payload(body), allow_oauth=loopback_client(request))
+
+
+@router.post("/api/ai-library/custom-tasks/run")
+def ai_run_fixed_task(request: Request, response: Response, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_access(request)
+    payload = _ai_payload(body)
+    response.headers["Cache-Control"] = "no-store"
+    usage = None
+
+    def receive_usage(tokens):
+        nonlocal usage
+        usage = asdict(tokens) if tokens is not None else None
+
+    try:
+        result = web_ai_custom_tasks.run(
+            request.app.state, payload, allow_oauth=loopback_client(request), on_usage=receive_usage,
+            prompt_language=_ai_language(request, payload.get("prompt_language")),
+        )
+        return {**result, "usage": usage}
+    except UserFacingError as exc:
+        return JSONResponse({**error_fields(exc), "usage": usage}, status_code=response_status(exc),
+                            headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/ai-library/usage")
+def ai_usage_summary(request: Request, days: int = Query(30, ge=1, le=90), _args=Depends(require_auth)):
+    _ai_access(request)
+    try:
+        return ai_usage.summary(request.app.state.web_contract.follow_state_root, include_oauth=loopback_client(request), days=days)
+    except (OSError, sqlite3.Error):
+        LOGGER.exception("Could not read library AI usage")
+        raise HTTPException(503, message_fields("api.aiLibrary.usageUnavailable")) from None
+
+
+@router.get("/api/ai-library/account-usage")
+def ai_account_usage(request: Request, provider: str,
+                     days: int = Query(30, ge=1, le=90), _args=Depends(require_auth)):
+    _ai_access(request)
+    return ai_usage.account_usage(request.app.state, provider, days)
+
+
+@router.post("/api/ai-library/search-plan")
+def ai_search_plan(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+    _ai_access(request)
+    usage = None
+
+    def receive_usage(tokens):
+        nonlocal usage
+        usage = asdict(tokens) if tokens is not None else None
+
+    try:
+        plan = web_ai_search.plan(request.app.state, body, allow_oauth=loopback_client(request), on_usage=receive_usage,
+                              prompt_language=_ai_language(request, body.get("prompt_language")))
+        return {**plan, "usage": usage}
+    except UserFacingError as exc:
+        return JSONResponse({**error_fields(exc), "usage": usage}, status_code=response_status(exc))
+
+
+@router.get("/api/ai-library/external-search")
+def ai_external_search(request: Request, q: str, _args=Depends(require_auth)):
+    _ai_access(request)
+    try:
+        return web_ai_search.external(request.app.state.web_contract, q)
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.get("/api/ai-library/search-models")
+def ai_search_models(request: Request, provider: str, _args=Depends(require_auth)):
+    _ai_access(request)
+    try:
+        if provider != "openai-oauth":
+            return web_ai_library.connection_models(request.app.state, {"provider": provider})
+        if not loopback_client(request):
+            raise HTTPException(403, message_fields("api.configuration.openOnHost"))
+        return web_ai_library.oauth_model_catalog(request.app.state)
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+    except web_ai_library.InferenceError as exc:
+        return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=502)
+
+
+@router.post("/api/ai-library/connections/verify")
+def ai_verify_connection(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    try:
+        return web_ai_library.verify_connection(request.app.state, _ai_key_payload(request, body))
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/task-profile")
+def ai_task_profile(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    try:
+        return web_ai_library.configure_task(request.app.state, body, allow_oauth=loopback_client(request))
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/connections/models")
+def ai_connection_models(request: Request, body: Any = Body(...), _args=Depends(require_auth)):
+    _ai_admin(request)
+    try:
+        return web_ai_library.connection_models(request.app.state, _ai_key_payload(request, body))
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/openai/oauth")
+def ai_openai_sign_in(request: Request, body: dict = Body(...), _args=Depends(require_auth)):
+    _ai_access(request)
+    if not loopback_client(request):
+        raise HTTPException(403, message_fields("api.configuration.openOnHost"))
+    try:
+        if body.get("disconnect") is True:
+            return ai_openai_oauth.disconnect(request.app.state)
+        model = body.get("model", ai_openai_oauth.DEFAULT_MODEL)
+        if not isinstance(model, str):
+            raise web_ai_library.InferenceError("provider")
+        if body.get("set_model") is True:
+            return ai_openai_oauth.set_model(request.app.state, model)
+        result_url = str(request.base_url.replace(path=ai_openai_oauth.RESULT_PATH))
+        return ai_openai_oauth.start(request.app.state, model, result_url=result_url)
+    except web_ai_library.InferenceError as exc:
+        return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=400)
+
+
+@router.post("/api/ai-library/openai/oauth/models")
+def ai_openai_models(request: Request, _args=Depends(require_auth)):
+    _ai_access(request)
+    if not loopback_client(request):
+        raise HTTPException(403, message_fields("api.configuration.openOnHost"))
+    try:
+        return web_ai_library.oauth_model_catalog(request.app.state)
+    except web_ai_library.InferenceError as exc:
+        return JSONResponse(message_fields("api.aiLibrary." + exc.code, key="error"), status_code=502)
+
+
+@router.get("/api/ai-library/assets/{asset_id}")
+def ai_asset_detail(request: Request, asset_id: int, _args=Depends(require_auth)):
+    _ai_access(request)
+    return web_ai_library.detail(request.app.state.web_contract, asset_id)
+
+
+@router.post("/api/ai-library/assets/{asset_id}")
+def ai_asset_suggest(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
+    _ai_access(request)
+    if body.get("provider") == "openai-oauth" and not loopback_client(request):
+        raise HTTPException(403, message_fields("api.configuration.openOnHost"))
+    try:
+        return web_ai_library.suggest(request.app.state, asset_id, body, allow_oauth=loopback_client(request),
+                                  prompt_language=_ai_language(request, body.get("prompt_language")))
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+
+
+@router.post("/api/ai-library/assets/{asset_id}/approve")
+def ai_asset_approve(request: Request, asset_id: int, body: dict = Body(...), _args=Depends(require_auth)):
+    _ai_access(request)
+    return web_ai_library.approve(request.app.state.web_contract, asset_id, body)
 
 
 @router.get("/api/sources")
@@ -107,7 +360,7 @@ def _own_data_path(raw: str) -> Path | None:
 
 @router.post("/api/reveal")
 def reveal(request: Request, body: dict[str, Any] = Body(default_factory=dict), args: dict[str, str] = Depends(require_auth)):
-    """在本机文件管理器里定位一个文件：媒体资产按 `id`，Peach 自己的数据按 `path`。
+    """定位文件；无桌面时返回服务端路径。媒体按 `id`，应用数据按 `path`。
 
     媒体那条用于「跳过去自己整理网盘目录」：A:/B: 是 CloudDrive 挂上来的盘符，在
     资源管理器里和本地目录没有区别。它的路径一律由服务端按 asset id 查出来——
@@ -126,18 +379,18 @@ def reveal(request: Request, body: dict[str, Any] = Body(default_factory=dict), 
         target = _own_data_path(str(body.get("path") or ""))
         if target is None:
             return JSONResponse({"error": "path not in the data root",
-                                 "message": "这个位置不归 Peach 管，只能自己打开"}, status_code=403)
+                                 **message_fields("api.routes.revealOutsideDataRoot")}, status_code=403)
         if not target.exists():
             return JSONResponse({"error": "file missing",
-                                 "message": "这个位置已经不在了"}, status_code=410)
+                                 **message_fields("api.routes.revealMissing")}, status_code=410)
         try:
             if not reveal_path(target):
-                return JSONResponse({"error": "unsupported platform",
-                                     "message": "这台机器上打不开文件管理器"}, status_code=501)
+                from .nas_directories import file_position
+                return {"ok": True, **file_position(target)}
         except OSError as error:
             LOGGER.warning("reveal failed for %s: %s", target, error)
             return JSONResponse({"error": "reveal failed",
-                                 "message": "打开文件管理器失败，请重试"}, status_code=500)
+                                 **message_fields("api.routes.revealFailed")}, status_code=500)
         return {"ok": True, "path": str(target)}
     try:
         asset_id = int(body.get("id"))
@@ -147,18 +400,32 @@ def reveal(request: Request, body: dict[str, Any] = Body(default_factory=dict), 
     if asset is None or not asset.path:
         return JSONResponse({"error": "not found"}, status_code=404)
     target = translate_ledger_path(asset.path)
+    from .nas_directories import available as desktop_available, file_position
+    if not desktop_available():
+        # 网页目录负责呈现离线、丢失和最后位置，定位入口不先阻塞探测文件。
+        return {"ok": True, **file_position(target, asset.path), "id": asset_id,
+                "location": asset.location}
     if is_unmapped(target):
         return JSONResponse(
             {"error": "source not mapped", "location": asset.location},
             status_code=409)
-    if not target.exists():
+    from . import media_io
+    try:
+        present = media_io.bounded(media_io.mount_key(target), target.exists)
+    except OSError:
+        # 网盘在期限内答不上：说明是盘没响应，不当成文件已删去提示对账。
+        return JSONResponse({"error": "source unreachable", "location": asset.location,
+                             **message_fields("api.routes.revealUnreachable")}, status_code=503)
+    if not present:
         # 文件已经不在了——正是「删完回来同步」的入口，前端据此提示对账。
         return JSONResponse(
             {"error": "file missing", "location": asset.location},
             status_code=410)
     try:
         if not reveal_path(target):
-            return JSONResponse({"error": "unsupported platform"}, status_code=501)
+            from .nas_directories import file_position
+            return {"ok": True, **file_position(target, asset.path), "id": asset_id,
+                    "location": asset.location}
     except OSError as error:
         LOGGER.warning("reveal failed for asset %s: %s", asset_id, error)
         return JSONResponse({"error": "reveal failed"}, status_code=500)
@@ -172,6 +439,54 @@ def opencode_go_models(request: Request, args: dict[str, str] = Depends(require_
     except ProviderUnavailable:
         return JSONResponse({"error": "provider unavailable"}, status_code=502)
     return {"ok": True, "provider": "opencode-go", "models": models}
+
+
+@router.post("/api/item-cover")
+async def item_cover_set(
+    request: Request,
+    _args: dict[str, str] = Depends(require_auth),
+):
+    """编辑资料里换封面（ADR-0165）。请求体就是图片字节，`id` 与 `origin` 走查询参数，
+    不用 multipart：与 `/api/taste/import` 同一个理由，不为一张图引入表单解析依赖。"""
+    from .item_cover import MAX_BYTES, set_user_cover
+    contract = request.app.state.web_contract
+    try:
+        asset_id = int(request.query_params.get("id") or 0)
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        return JSONResponse(message_fields("errors.itemEdit.malformed", key="error"), status_code=400)
+    if declared > MAX_BYTES:
+        return JSONResponse(message_fields("errors.itemCover.tooLarge", key="error"), status_code=413)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BYTES:
+            return JSONResponse(message_fields("errors.itemCover.tooLarge", key="error"), status_code=413)
+    try:
+        receipt = await asyncio.to_thread(set_user_cover, contract, asset_id, bytes(body),
+                                          origin=str(request.query_params.get("origin") or "upload"))
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+    contract.cache_bust()
+    return {"ok": True, "receipt": receipt, "item": web_contract.q_item(contract, asset_id)}
+
+
+@router.post("/api/item-cover/restore")
+async def item_cover_restore(
+    request: Request,
+    body: dict = Body(...),
+    _args: dict[str, str] = Depends(require_auth),
+):
+    """换回刮削封面：有备份放回备份，没有就撤掉用户那张，等下一次采集补上。"""
+    from .item_cover import restore_user_cover
+    contract = request.app.state.web_contract
+    asset_id = int(body.get("id") or 0)
+    try:
+        receipt = await asyncio.to_thread(restore_user_cover, contract, asset_id)
+    except UserFacingError as exc:
+        return JSONResponse(error_fields(exc), status_code=response_status(exc))
+    contract.cache_bust()
+    return {"ok": True, "receipt": receipt, "item": web_contract.q_item(contract, asset_id)}
 
 
 @router.post("/api/taste/import")
@@ -191,7 +506,7 @@ async def taste_import(
     except ValueError:
         declared = 0
     if declared > maximum:
-        return JSONResponse({"error": "导出文件超过 1 GB"}, status_code=413)
+        return JSONResponse(message_fields("api.routes.importTooLarge", key="error"), status_code=413)
     filename = unquote(request.headers.get("x-peach-filename") or "history-export")
     filename = re.sub(r"[^\w.()\-\u3400-\u9fff]+", "-", os.path.basename(filename)).strip(".-")
     filename = filename[-160:] or "history-export"
@@ -210,7 +525,7 @@ async def taste_import(
                 digest.update(chunk)
                 await asyncio.to_thread(handle.write, chunk)
         if not size:
-            raise ValueError("导出文件为空")
+            raise UserValueError("api.routes.importEmpty")
         target = root / f"{digest.hexdigest()[:12]}-{filename}"
         if target.exists():
             temporary.unlink()
@@ -231,13 +546,21 @@ async def taste_import(
         }
     except OverflowError:
         temporary.unlink(missing_ok=True)
-        return JSONResponse({"error": "导出文件超过 1 GB"}, status_code=413)
+        return JSONResponse(message_fields("api.routes.importTooLarge", key="error"), status_code=413)
     except (BrowserexportError, OSError, ValueError, TypeError) as exc:
         temporary.unlink(missing_ok=True)
         if imported_target is not None:
             imported_target.unlink(missing_ok=True)
         LOGGER.warning("taste history import rejected: %s", exc)
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(error_fields(exc), status_code=400)
+
+
+def _not_found(exc: KeyError) -> JSONResponse:
+    """任务那两条路由的 404：带 code 的（`jobs.TaskRunMissing`）给原句与 code，
+    别的 `KeyError` 照旧给原句。`str(KeyError(...))` 会把消息连引号一起带出来，取 args 才是那句话本身。"""
+    if isinstance(exc, UserFacingError):
+        return JSONResponse(error_fields(exc), status_code=404)
+    return JSONResponse({"error": str(exc.args[0])}, status_code=404)
 
 
 @router.get("/api/tasks/{run_id}")
@@ -247,8 +570,7 @@ def task_run_detail(request: Request, run_id: int,
     try:
         return web_tasks.q_task(request.app.state.web_contract, run_id)
     except KeyError as exc:
-        # `str(KeyError(...))` 会把消息连引号一起带出来，取 args 才是那句话本身。
-        return JSONResponse({"error": str(exc.args[0])}, status_code=404)
+        return _not_found(exc)
 
 
 @router.post('/api/tasks/{run_id}/control')
@@ -264,9 +586,9 @@ def task_run_control(request: Request, run_id: int, body: dict = Body(default_fa
             current = _current(contract)
             active = _active_run(contract, current)
             if active is None or active.id != run_id:
-                raise ValueError('任务已变化，请刷新后重试')
+                raise UserValueError('api.routes.taskChanged')
             if not contract.task_runs.enabled or run.host != contract.task_runs.host:
-                raise PermissionError('请在执行这轮任务的写入端操作')
+                return JSONResponse(message_fields('api.routes.taskOnOtherHost', key='error'), status_code=403)
             w_library_processing(contract, {'action': body.get('action'), 'job_id': current.get('job_id'),
                                              'speed_mode': body.get('speed_mode')})
         else:
@@ -274,11 +596,11 @@ def task_run_control(request: Request, run_id: int, body: dict = Body(default_fa
         contract.followups.wake()
         return web_tasks.q_task(contract, run_id)
     except KeyError as exc:
-        return JSONResponse({'error': str(exc.args[0])}, status_code=404)
+        return _not_found(exc)
     except PermissionError as exc:
         return JSONResponse({'error': str(exc)}, status_code=403)
     except ValueError as exc:
-        return JSONResponse({'error': str(exc)}, status_code=409)
+        return JSONResponse(error_fields(exc), status_code=409)
 
 
 @router.post(push_discovery.WEBHOOK_PATH, status_code=204)
@@ -295,20 +617,20 @@ def clouddrive_inbox(request: Request, body: dict[str, Any] = Body(default_facto
     """
     service = request.app.state.push_discovery
     if not (service.available and service.config.enabled and service.config.cloud):
-        raise HTTPException(404, "这个地址下没有页面。")
+        raise HTTPException(404, message_fields("http.notFound"))
     host = request.client.host if request.client else ""
     if not push_discovery.allowed_source(host):
-        LOGGER.warning("推送发现拒收来自 %s 的请求", host or "未知来源")
-        raise HTTPException(404, "这个地址下没有页面。")
+        LOGGER.warning("Push discovery rejected a request from %s", host or "an unknown address")
+        raise HTTPException(404, message_fields("http.notFound"))
     if not service.secret.matches(request.headers.get(push_discovery.SECRET_HEADER, "")):
-        LOGGER.warning("推送发现拒收密钥不符的请求")
-        raise HTTPException(404, "这个地址下没有页面。")
+        LOGGER.warning("Push discovery rejected a request with a mismatched key")
+        raise HTTPException(404, message_fields("http.notFound"))
     for cloud_path in push_discovery.parse_notification(body):
         try:
             service.submit_cloud(cloud_path)
         except push_discovery.CloudPathError as exc:
             # 一条路径映射不出来，同一批里的其余条目照常登记。
-            LOGGER.info("推送发现跳过一条云端路径：%s", exc)
+            LOGGER.info("Push discovery skipped a cloud path: %s", exc)
     return Response(status_code=204)
 
 
@@ -333,13 +655,13 @@ def _conflict(error: TaskRunConflict) -> JSONResponse:
     不用 500 也不用 200：这不是故障，用户的请求也没有生效。前端拿 `blocking_run_id`
     直接跳到活动页上的那一行，比一句「已有任务在进行」有用得多。
 
-    `message` 是给人看的那句话，所以在这里用 `task_label` 翻一次：异常自己住在 `jobs`
-    里，那一层在 `task_runs` 下面，拿不到中文名表。
+    `message` 是给人看的那句话（带 `message_code`），任务名在这里用 `task_label` 填进参数：
+    异常自己住在 `jobs` 里，那一层在 `task_runs` 下面，拿不到任务名表。
     """
     return JSONResponse(
         {"error": "task already running", "task_key": error.task_key,
          "blocking_run_id": error.blocking_run_id,
-         "message": f"{task_label(error.task_key)}已有一轮在进行，等它跑完再试"},
+         **message_fields("api.routes.taskAlreadyRunning", {"task": task_label(error.task_key)})},
         status_code=409)
 
 
@@ -381,13 +703,19 @@ def api_get(request: Request, route: str, args: dict[str, str] = Depends(require
     except TaskRunConflict as exc:
         return _conflict(exc)
     except TaskCancelled:
-        return JSONResponse({'error': '任务已取消，已保存的结果保留'}, status_code=409)
+        return JSONResponse(message_fields('api.routes.taskCanceled', key='error'), status_code=409)
     except UpdateBusy as exc:
-        return JSONResponse({'error': 'update in progress', 'message': str(exc)}, status_code=409)
+        return JSONResponse({'error': 'update in progress', **message_fields(exc.code, exc.params)}, status_code=409)
     except FolderRuleConflict as exc:
-        return JSONResponse({'error': 'folder rule conflict', 'message': str(exc)}, status_code=409)
+        return JSONResponse({'error': 'folder rule conflict', **message_fields(exc.code, exc.params)}, status_code=409)
     except KeyError:
         return JSONResponse({"error": "not found"}, status_code=404)
+    except UserFacingError as exc:
+        # 带 code 的拒收（含 `UserValueError`）给原句与 code，不加异常类名前缀；5xx 照旧记进日志。
+        status = response_status(exc)
+        if status >= 500:
+            LOGGER.exception("unhandled GET contract error for /api/%s", route)
+        return JSONResponse(error_fields(exc), status_code=status)
     except (TypeError, ValueError) as exc:
         return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
     except Exception:
@@ -418,6 +746,8 @@ def api_post(
                 "error": "ledger read-only",
                 "detail": sync.detail,
                 "message": sync.read_only_message,
+                "message_code": sync.read_only_phrase["code"],
+                "message_params": sync.read_only_phrase.get("params", {}),
             },
             status_code=409,
         )
@@ -425,11 +755,11 @@ def api_post(
         return web_contract.dispatch_api_post(
             request.app.state.web_contract, route_path, body)
     except TaskCancelled:
-        return JSONResponse({'error': '任务已取消，已保存的结果保留'}, status_code=409)
+        return JSONResponse(message_fields('api.routes.taskCanceled', key='error'), status_code=409)
     except TaskRunConflict as exc:
         return _conflict(exc)
     except UpdateBusy as exc:
-        return JSONResponse({'error': 'update in progress', 'message': str(exc)}, status_code=409)
+        return JSONResponse({'error': 'update in progress', **message_fields(exc.code, exc.params)}, status_code=409)
     except KeyError:
         return JSONResponse({"error": "not found"}, status_code=404)
     except RevisionConflict as exc:
@@ -444,11 +774,15 @@ def api_post(
             },
             status_code=409,
         )
-    except (TypeError, ValueError) as exc:
-        # 拒收原因只落本机错误日志，诊断包据此解释页面上的 400；4xx 不远程上报。
+    except (UserFacingError, TypeError, ValueError) as exc:
+        # 拒收原因只落本机错误日志，诊断包据此解释页面上的 4xx；4xx 不远程上报。
+        # 带 code 的拒收（含 `UserValueError`）给原句与 code，不加异常类名前缀。
         from .error_reporting import event
-        event('http-request', exc, method='POST', route=route_path.lstrip('/'), status_code=400)
-        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
+        coded = isinstance(exc, UserFacingError)
+        status = response_status(exc) if coded else 400
+        event('http-request', exc, method='POST', route=route_path.lstrip('/'), status_code=status)
+        return JSONResponse(error_fields(exc) if coded else {"error": f"{type(exc).__name__}: {exc}"},
+                            status_code=status)
     except Exception:
         LOGGER.exception("unhandled POST contract error for /api/%s", route)
         return JSONResponse({"error": "internal server error"}, status_code=500)
